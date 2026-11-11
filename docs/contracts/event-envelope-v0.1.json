@@ -1,0 +1,17 @@
+{
+  "schema_version": "0.1",
+  "event_id": "future-mvp-0.2",
+  "occurred_at": "2026-11-01T00:00:00Z",
+  "source": {
+    "kind": "wazuh",
+    "agent_id": "future",
+    "agent_name": "future"
+  },
+  "payload": {},
+  "trace": {
+    "ingested_at": null,
+    "correlated_at": null,
+    "scored_at": null,
+    "prioritized_at": null
+  }
+}
