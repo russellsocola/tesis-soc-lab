@@ -1,0 +1,32 @@
+{
+  "policy_name": "soclab-hybrid-priority-engineering",
+  "policy_version": "priority-0.1.0-engineering",
+  "schema_version": "0.6.0",
+  "validation_status": "NOT_FOR_RESEARCH_CLAIMS",
+  "description": "Engineering-only explainable fusion policy for validating the SOC pipeline. Weights and thresholds are not thesis validation results.",
+  "wazuh": {
+    "maximum_level": 16,
+    "normalization": "clamp(rule_level / 16, 0, 1)"
+  },
+  "weights": {
+    "wazuh": 0.30,
+    "random_forest": 0.35,
+    "mini_batch_kmeans": 0.20,
+    "freshness": 0.10,
+    "frequency": 0.05
+  },
+  "context": {
+    "freshness_definition": "remaining validity fraction from last_seen to valid_until for ACTIVE/WATCH; otherwise 0",
+    "frequency_definition": "min(observation_count / saturation, 1)",
+    "frequency_saturation_observations": 5
+  },
+  "thresholds": {
+    "medium_min": 40,
+    "high_min": 60,
+    "critical_min": 80
+  },
+  "overrides": {
+    "suppressed_ioc_statuses": ["WHITELISTED", "REVOKED"],
+    "suppressed_status_score_cap": 20
+  }
+}

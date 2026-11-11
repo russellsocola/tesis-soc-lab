@@ -69,6 +69,7 @@ services:
       - ./postgres/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
       - ./postgres/002_ml_schema.sql:/docker-entrypoint-initdb.d/002_ml_schema.sql:ro
       - ./postgres/003_cluster_schema.sql:/docker-entrypoint-initdb.d/003_cluster_schema.sql:ro
+      - ./postgres/004_priority_schema.sql:/docker-entrypoint-initdb.d/004_priority_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soclab} -d ${POSTGRES_DB:-soclab}"]
       interval: 5s
@@ -150,6 +151,29 @@ services:
       postgres:
         condition: service_healthy
 
+  priority-engine:
+    profiles: ["priority"]
+    build:
+      context: ../../services/priority_engine
+      args:
+        KAFKA_PYTHON_VERSION: ${KAFKA_PYTHON_VERSION:-3.0.12}
+        PSYCOPG_VERSION: ${PSYCOPG_VERSION:-3.3.6}
+    container_name: soclab-priority-engine
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_INPUT_TOPIC: soc.ml.clustered
+      KAFKA_OUTPUT_TOPIC: soc.alerts.prioritized
+      KAFKA_GROUP_ID: soclab-priority-v0.6
+      DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
+      POLICY_PATH: /app/policy.json
+      RF_WAIT_SECONDS: ${PRIORITY_RF_WAIT_SECONDS:-20}
+      LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
 
 volumes:
   kafka_data:

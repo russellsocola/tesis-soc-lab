@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — Explainable hybrid priority engine
+
+- Agrega `soclab-priority-engine`.
+- Fusiona severidad Wazuh + probabilidad RF + señal MBK + frescura + frecuencia del IoC.
+- Agrega política versionada `priority-0.1.0-engineering` con `NOT_FOR_RESEARCH_CLAIMS`.
+- Normaliza Wazuh sobre 0–16 y registra la contribución de cada señal en puntos.
+- Pesos engineering: Wazuh 30 %, RF 35 %, MBK 20 %, freshness 10 %, frequency 5 %.
+- Umbrales engineering: LOW <40, MEDIUM >=40, HIGH >=60, CRITICAL >=80.
+- Agrega cap de 20 puntos para IoCs `WHITELISTED`/`REVOKED`.
+- Agrega tópico `soc.alerts.prioritized` con retención de 7 días.
+- Agrega migración `004_priority_schema.sql` con `priority_policies`, `priority_results` y `v_priority_latest`.
+- Usa PostgreSQL como rendezvous para enlazar RF y MBK por `trace_id`, `ioc_id` y feature schema.
+- Agrega `priority-test`, `priority-peek`, `priority-logs`, `priority-policy-info` y `test-priority`.
+- Agrega ADR-0009 y contrato `alert-prioritized-v0.6`.
+- Registra la validación local de MVP 0.5 del 2026-11-07.
+
 ## 0.5.0 — Mini-Batch K-Means engineering clustering
 
 - Agrega `soclab-mbk-clusterer` en paralelo con el Random Forest.

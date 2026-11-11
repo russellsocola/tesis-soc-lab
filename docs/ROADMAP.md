@@ -15,11 +15,11 @@ Feature pipeline versionado + Random Forest + `ml_models` + `ml_results` + `soc.
 ## MVP 0.4.1 — VALIDADO
 Feature schema `0.4.1` endurecido semánticamente y RF `rf-0.1.1-engineering-seed` validado E2E.
 
-## MVP 0.5 — ESTE ZIP
-Mini-Batch K-Means en paralelo con RF, usando el mismo feature schema 0.4.1; cluster, distancia al centroide, señal normalizada, persistencia y `soc.ml.clustered`.
+## MVP 0.5 — VALIDADO
+Mini-Batch K-Means en paralelo con RF, mismo feature schema 0.4.1, persistencia y `soc.ml.clustered`.
 
-## MVP 0.6
-Motor de prioridad: severidad Wazuh + probabilidad RF + señal MBK + vigencia/contexto.
+## MVP 0.6 — ESTE ZIP
+Motor híbrido explicable: Wazuh + RF + MBK + frescura/frecuencia -> `priority_score`, LOW/MEDIUM/HIGH/CRITICAL, persistencia y `soc.alerts.prioritized`.
 
 ## MVP 0.7
 API + frontend del analista: validar / falso positivo / escalar / aprobar / rechazar.

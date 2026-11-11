@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.6.0",
+  "result_id": "f95b7286-0c4d-59e5-a98d-c442dc6c9f27",
+  "trace_id": "a7994e46-c3f5-5779-8a89-7632b1207361",
+  "wazuh_event_id": "1794068745.4048",
+  "ioc_id": "0a89fe91-3b40-505d-a0cf-2d1f594f7f55",
+  "ioc_type": "ipv4",
+  "normalized_value": "203.0.113.166",
+  "inputs": {
+    "wazuh": {"rule_id": "5710", "rule_level": 5, "rule_description": "sshd event", "normalized_severity": 0.3125},
+    "random_forest": {"result_id": "210292d2-02de-5e60-9c8c-598021375acf", "model_version": "rf-0.1.1-engineering-seed", "predicted_class": "malicious", "malicious_probability": 0.826058, "inference_latency_ms": 20.993},
+    "mini_batch_kmeans": {"result_id": "bbf09257-c9de-5af1-a2ba-2daea0cc7373", "model_version": "mbk-0.1.0-engineering-seed", "cluster_id": 0, "distance_to_centroid": 1.62961346, "anomaly_signal": 0.55515815, "inference_latency_ms": 17.7084},
+    "context": {"ioc_status": "ACTIVE", "last_seen": "2026-11-07T16:25:45+00:00", "valid_until": "2026-11-08T16:25:45+00:00", "observation_count": 1, "freshness_signal": 1.0, "frequency_signal": 0.2}
+  },
+  "priority": {
+    "score": 60.3902,
+    "level": "HIGH",
+    "policy_version": "priority-0.1.0-engineering",
+    "validation_status": "NOT_FOR_RESEARCH_CLAIMS",
+    "weights": {"wazuh": 0.3, "random_forest": 0.35, "mini_batch_kmeans": 0.2, "freshness": 0.1, "frequency": 0.05},
+    "component_points": {"wazuh": 9.375, "random_forest": 28.91203, "mini_batch_kmeans": 11.103163, "freshness": 10.0, "frequency": 1.0},
+    "override_applied": null
+  },
+  "calculation_latency_ms": 0.42,
+  "prioritized_at_epoch_ms": 1794068747000
+}

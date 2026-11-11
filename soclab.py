@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.4.1.
+"""SOC Lab incremental bootstrap CLI — MVP 0.6.0.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
 MVP 0.3.1: normalized IoCs -> PostgreSQL + Kafka.
 MVP 0.4.1: feature-semantics hardening + Random Forest engineering scoring.
 MVP 0.5.0: Mini-Batch K-Means engineering clustering signal.
+MVP 0.6.0: explainable hybrid priority engine (Wazuh + RF + MBK + context).
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -70,16 +71,19 @@ POSTGRES_USER = PLATFORM_PIN.get("POSTGRES_USER", "soclab")
 POSTGRES_PASSWORD = PLATFORM_PIN.get("POSTGRES_PASSWORD", "soclab_dev_only")
 POSTGRES_HOST_PORT = PLATFORM_PIN.get("POSTGRES_HOST_PORT", "5433")
 IOC_TTL_HOURS = PLATFORM_PIN.get("IOC_TTL_HOURS", "24")
+PRIORITY_RF_WAIT_SECONDS = PLATFORM_PIN.get("PRIORITY_RF_WAIT_SECONDS", "20")
 KAFKA_CONTAINER = "soclab-kafka"
 BRIDGE_CONTAINER = "soclab-ingest-bridge"
 POSTGRES_CONTAINER = "soclab-postgres"
 NORMALIZER_CONTAINER = "soclab-normalizer"
 ML_SCORER_CONTAINER = "soclab-ml-scorer"
 MBK_CLUSTERER_CONTAINER = "soclab-mbk-clusterer"
+PRIORITY_ENGINE_CONTAINER = "soclab-priority-engine"
 RAW_TOPIC = "soc.alerts.raw"
 NORMALIZED_TOPIC = "soc.ioc.normalized"
 ML_SCORED_TOPIC = "soc.ml.scored"
 ML_CLUSTERED_TOPIC = "soc.ml.clustered"
+PRIORITIZED_TOPIC = "soc.alerts.prioritized"
 DLQ_TOPIC = "soc.dlq"
 
 
@@ -504,6 +508,7 @@ def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
                 f"POSTGRES_PASSWORD={POSTGRES_PASSWORD}",
                 f"POSTGRES_HOST_PORT={POSTGRES_HOST_PORT}",
                 f"IOC_TTL_HOURS={IOC_TTL_HOURS}",
+                f"PRIORITY_RF_WAIT_SECONDS={PRIORITY_RF_WAIT_SECONDS}",
                 "",
             ]
         ),
@@ -608,7 +613,7 @@ def kafka_topics(_: argparse.Namespace) -> int:
         ],
         check=False,
     )
-    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, ML_SCORED_TOPIC, ML_CLUSTERED_TOPIC, DLQ_TOPIC):
+    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, ML_SCORED_TOPIC, ML_CLUSTERED_TOPIC, PRIORITIZED_TOPIC, DLQ_TOPIC):
         run(
             [
                 "docker",
@@ -725,7 +730,7 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
@@ -770,7 +775,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start cumulative MVP 0.5 without recreating Wazuh/agent or deleting data."""
+    """Start cumulative MVP 0.6 without recreating Wazuh/agent or deleting data."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -791,6 +796,7 @@ def platform_up(_: argparse.Namespace) -> int:
     create_topic(NORMALIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(ML_SCORED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(ML_CLUSTERED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(PRIORITIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
 
     print("Waiting for PostgreSQL health...")
@@ -810,10 +816,15 @@ def platform_up(_: argparse.Namespace) -> int:
         print("[ERROR] Could not apply the clustering database migration.")
         return 1
 
-    # Build/start both analytical branches after their tables/topics exist.
+    priority_migration = PLATFORM / "postgres" / "004_priority_schema.sql"
+    if apply_postgres_migration(priority_migration) != 0:
+        print("[ERROR] Could not apply the priority-engine database migration.")
+        return 1
+
+    # Build/start both analytical branches and the fusion layer after tables/topics exist.
     cmd = platform_compose_base() + [
-        "--profile", "data", "--profile", "ml", "--profile", "cluster",
-        "up", "-d", "--build", "ml-scorer", "mbk-clusterer"
+        "--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority",
+        "up", "-d", "--build", "ml-scorer", "mbk-clusterer", "priority-engine"
     ]
     run(cmd, cwd=PLATFORM)
 
@@ -841,6 +852,12 @@ def platform_up(_: argparse.Namespace) -> int:
         run(["docker", "logs", "--tail", "160", MBK_CLUSTERER_CONTAINER], check=False)
         return 1
 
+    print("Waiting for hybrid priority engine stability...")
+    if not wait_service_stable(PRIORITY_ENGINE_CONTAINER, timeout=90, stable_seconds=8):
+        print("[ERROR] Hybrid priority engine is unstable.")
+        run(["docker", "logs", "--tail", "180", PRIORITY_ENGINE_CONTAINER], check=False)
+        return 1
+
     print(f"[OK] Kafka: {KAFKA_IMAGE}")
     print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
     print(f"[OK] scikit-learn: {SCIKIT_LEARN_VERSION}")
@@ -848,14 +865,17 @@ def platform_up(_: argparse.Namespace) -> int:
     print("[OK] IoC normalizer is running")
     print("[OK] Random Forest scorer is running")
     print("[OK] Mini-Batch K-Means clusterer is running")
+    print("[OK] Hybrid priority engine is running")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_SCORED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_CLUSTERED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {PRIORITIZED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
     print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
     print("[INFO] RF and MBK models are engineering seeds only; their synthetic diagnostics are NOT thesis validation results.")
-    print("Next: `python soclab.py cluster-test` (or `python soclab.py ml-test` for RF only)")
+    print("[INFO] Priority weights/thresholds are an explainable engineering policy, NOT calibrated thesis results.")
+    print("Next: `python soclab.py priority-test` (or `cluster-test` for RF + MBK only)")
     return 0
 
 
@@ -1280,6 +1300,210 @@ def test_cluster(_: argparse.Namespace) -> int:
     )
     return cp.returncode
 
+
+def preflight_priority_pipeline() -> list[str]:
+    problems = preflight_cluster_pipeline()
+    state = container_state(PRIORITY_ENGINE_CONTAINER)
+    if state != "running":
+        problems.append(f"Priority engine state is {state!r}; expected 'running'.")
+    elif not wait_container_stable(PRIORITY_ENGINE_CONTAINER, seconds=3):
+        problems.append("Priority engine is restarting or unstable.")
+    return problems
+
+
+def find_marker_priority(marker: str, normalized_value: str) -> dict[str, object] | None:
+    sql = f"""
+    SELECT json_build_object(
+        'trace_id', e.trace_id::text,
+        'wazuh_event_id', e.wazuh_event_id,
+        'ioc_id', i.ioc_id::text,
+        'ioc_type', i.ioc_type,
+        'normalized_value', i.normalized_value,
+        'ioc_status', i.status,
+        'priority_result_id', p.result_id::text,
+        'policy_version', p.policy_version,
+        'priority_score', p.priority_score,
+        'priority_level', p.priority_level,
+        'wazuh_rule_level', p.wazuh_rule_level,
+        'rf_result_id', p.rf_result_id::text,
+        'rf_model_version', r.model_version,
+        'rf_predicted_class', r.predicted_class,
+        'rf_probability', p.rf_probability,
+        'mbk_result_id', p.cluster_result_id::text,
+        'mbk_model_version', c.model_version,
+        'cluster_id', c.cluster_id,
+        'distance_to_centroid', c.distance_to_centroid,
+        'mbk_anomaly_signal', p.mbk_anomaly_signal,
+        'freshness_signal', p.freshness_signal,
+        'frequency_signal', p.frequency_signal,
+        'observation_count', (SELECT count(*) FROM ioc_observations x WHERE x.ioc_id=i.ioc_id),
+        'component_scores', p.component_scores,
+        'explanation', p.explanation,
+        'calculation_latency_ms', p.calculation_latency_ms,
+        'validation_status', pp.validation_status
+    )::text
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+      JOIN priority_results p ON p.trace_id=e.trace_id AND p.ioc_id=i.ioc_id
+      JOIN priority_policies pp ON pp.policy_version=p.policy_version
+      JOIN ml_results r ON r.result_id=p.rf_result_id
+      JOIN cluster_results c ON c.result_id=p.cluster_result_id
+     WHERE e.full_log LIKE '%{marker}%' AND i.normalized_value='{normalized_value}'
+     ORDER BY p.prioritized_at DESC
+     LIMIT 1;
+    """
+    raw = db_scalar(sql)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def wait_marker_priority(marker: str, normalized_value: str, timeout: int = 120) -> dict[str, object] | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            result = find_marker_priority(marker, normalized_value)
+        except RuntimeError:
+            result = None
+        if result:
+            return result
+        time.sleep(2)
+    return None
+
+
+def priority_test(_: argparse.Namespace) -> int:
+    problems = preflight_priority_pipeline()
+    if problems:
+        print("[FAIL] Hybrid priority pipeline preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect priority/cluster/ML logs.")
+        return 2
+
+    octet = 10 + (int(uuid.uuid4().hex[:4], 16) % 240)
+    test_ip = f"203.0.113.{octet}"
+    marker = f"soclabprio-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker, srcip=test_ip)
+    print("Generated hybrid priority end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> Kafka -> normalizer -> RF + MBK -> Priority Engine -> PostgreSQL...")
+
+    result = wait_marker_priority(marker, test_ip, timeout=130)
+    if not result:
+        print("[FAIL] Priority result was not persisted within the timeout.")
+        print("Inspect:")
+        print("  python soclab.py bridge-logs")
+        print("  python soclab.py normalizer-logs")
+        print("  python soclab.py ml-logs")
+        print("  python soclab.py cluster-logs")
+        print("  python soclab.py priority-logs")
+        return 2
+
+    components = result.get("component_scores") or {}
+    component_total = sum(float(v) for v in components.values()) if isinstance(components, dict) else -1.0
+    score = float(result.get("priority_score") or 0.0)
+
+    print("\n[OK] Hybrid priority calculation verified.")
+    print(f"trace_id: {result.get('trace_id')}")
+    print(f"wazuh event_id: {result.get('wazuh_event_id')}")
+    print(f"ioc_id: {result.get('ioc_id')}")
+    print(f"normalized_value: {result.get('normalized_value')}")
+    print(f"ioc_status: {result.get('ioc_status')}")
+    print("\n--- Input signals ---")
+    print(f"wazuh_rule_level: {result.get('wazuh_rule_level')}")
+    print(f"rf_model_version: {result.get('rf_model_version')}")
+    print(f"rf_predicted_class: {result.get('rf_predicted_class')}")
+    print(f"rf_malicious_probability: {result.get('rf_probability')}")
+    print(f"mbk_model_version: {result.get('mbk_model_version')}")
+    print(f"cluster_id: {result.get('cluster_id')}")
+    print(f"distance_to_centroid: {result.get('distance_to_centroid')}")
+    print(f"mbk_anomaly_signal: {result.get('mbk_anomaly_signal')}")
+    print(f"freshness_signal: {result.get('freshness_signal')}")
+    print(f"frequency_signal: {result.get('frequency_signal')}")
+    print(f"observation_count: {result.get('observation_count')}")
+    print("\n--- Explainable priority ---")
+    for name in ("wazuh", "random_forest", "mini_batch_kmeans", "freshness", "frequency"):
+        if isinstance(components, dict) and name in components:
+            print(f"{name}_points: {components[name]}")
+    print(f"component_points_sum: {component_total:.4f}")
+    print(f"priority_score: {result.get('priority_score')}")
+    print(f"priority_level: {result.get('priority_level')}")
+    print(f"policy_version: {result.get('policy_version')}")
+    print(f"validation_status: {result.get('validation_status')}")
+    print(f"calculation_latency_ms: {result.get('calculation_latency_ms')}")
+    print(f"topic: {PRIORITIZED_TOPIC}")
+    print(f"database: PostgreSQL / {POSTGRES_DB}")
+
+    if abs(component_total - score) > 0.02:
+        # A configured status override may cap the score; the generated test is ACTIVE,
+        # so a mismatch here would be unexpected and should block acceptance.
+        print("[FAIL] Priority score does not match the explainable component sum.")
+        return 2
+    print("[OK] Priority score is explainable as the sum of versioned components.")
+    print("[OK] Same IoC/trace links Wazuh, Random Forest, MBK and the final priority decision.")
+    print("[INFO] Weights and thresholds are an engineering policy and are NOT thesis validation results.")
+    return 0
+
+
+def priority_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), PRIORITY_ENGINE_CONTAINER], check=False)
+    return 0
+
+
+def priority_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    sql = f"""
+    SELECT i.normalized_value || E'\\t' || p.priority_level || E'\\t' ||
+           round(p.priority_score::numeric,2)::text || E'\\t' ||
+           p.wazuh_rule_level::text || E'\\t' ||
+           round(p.rf_probability::numeric,4)::text || E'\\t' ||
+           round(p.mbk_anomaly_signal::numeric,4)::text || E'\\t' ||
+           round(p.freshness_signal::numeric,4)::text || E'\\t' ||
+           round(p.frequency_signal::numeric,4)::text || E'\\t' ||
+           p.policy_version || E'\\t' ||
+           to_char(p.prioritized_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')
+      FROM priority_results p
+      JOIN iocs i ON i.ioc_id=p.ioc_id
+     ORDER BY p.prioritized_at DESC
+     LIMIT {max(1, min(args.limit, 100))};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("ioc\tpriority\tscore\twazuh_level\trf_probability\tmbk_anomaly\tfreshness\tfrequency\tpolicy\tprioritized_at_utc")
+    print(cp.stdout.strip() or "(no priority results persisted yet)")
+    return 0
+
+
+def priority_policy_info(_: argparse.Namespace) -> int:
+    if container_state(PRIORITY_ENGINE_CONTAINER) != "running":
+        print("Priority engine is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    run(["docker", "exec", PRIORITY_ENGINE_CONTAINER, "cat", "/app/policy.json"], check=False)
+    return 0
+
+
+def test_priority(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "priority_engine"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/priority_engine/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT), env=env, text=True,
+    )
+    return cp.returncode
+
+
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
     return 0
@@ -1461,6 +1685,8 @@ def status(_: argparse.Namespace) -> int:
         print("[WARN] ML scorer is not stable. Run `python soclab.py ml-logs`.")
     if container_state(MBK_CLUSTERER_CONTAINER) not in {"running", "missing"}:
         print("[WARN] MBK clusterer is not stable. Run `python soclab.py cluster-logs`.")
+    if container_state(PRIORITY_ENGINE_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] Priority engine is not stable. Run `python soclab.py priority-logs`.")
     return 0
 
 
@@ -1491,7 +1717,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -1501,7 +1727,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.5 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.6 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1521,7 +1747,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.5.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.6.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1538,7 +1764,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.5: RF + Mini-Batch K-Means analytical branches").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.6: RF + MBK + explainable hybrid priority engine").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -1576,6 +1802,14 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--tail", type=int, default=160)
     cl.set_defaults(func=cluster_logs)
     sub.add_parser("cluster-model-info", help="Show metadata for the engineering seed Mini-Batch K-Means model").set_defaults(func=cluster_model_info)
+    sub.add_parser("priority-test", help="Generate an event and prove explainable hybrid prioritization end to end").set_defaults(func=priority_test)
+    pp = sub.add_parser("priority-peek", help="Show recent hybrid priority decisions and input signals")
+    pp.add_argument("--limit", type=int, default=10)
+    pp.set_defaults(func=priority_peek)
+    plog = sub.add_parser("priority-logs", help="Show hybrid priority engine logs")
+    plog.add_argument("--tail", type=int, default=180)
+    plog.set_defaults(func=priority_logs)
+    sub.add_parser("priority-policy-info", help="Show the active explainable priority policy").set_defaults(func=priority_policy_info)
 
     dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
     dp.add_argument("--limit", type=int, default=10)
@@ -1594,6 +1828,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-normalizer", help="Run local IoC normalization unit tests").set_defaults(func=test_normalizer)
     sub.add_parser("test-ml", help="Run local ML feature extraction unit tests").set_defaults(func=test_ml)
     sub.add_parser("test-cluster", help="Run local MBK math/schema regression tests").set_defaults(func=test_cluster)
+    sub.add_parser("test-priority", help="Run local explainable priority-policy regression tests").set_defaults(func=test_priority)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 

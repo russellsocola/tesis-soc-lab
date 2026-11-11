@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soclab:alert-prioritized:0.6.0",
+  "title": "SOC Lab prioritized alert",
+  "type": "object",
+  "required": ["schema_version", "result_id", "trace_id", "wazuh_event_id", "ioc_id", "ioc_type", "normalized_value", "inputs", "priority", "calculation_latency_ms", "prioritized_at_epoch_ms"],
+  "properties": {
+    "schema_version": {"const": "0.6.0"},
+    "result_id": {"type": "string", "format": "uuid"},
+    "trace_id": {"type": "string", "format": "uuid"},
+    "wazuh_event_id": {"type": "string"},
+    "ioc_id": {"type": "string", "format": "uuid"},
+    "ioc_type": {"type": "string"},
+    "normalized_value": {"type": "string"},
+    "inputs": {
+      "type": "object",
+      "required": ["wazuh", "random_forest", "mini_batch_kmeans", "context"],
+      "properties": {
+        "wazuh": {"type": "object", "required": ["rule_level", "normalized_severity"]},
+        "random_forest": {"type": "object", "required": ["result_id", "model_version", "malicious_probability"]},
+        "mini_batch_kmeans": {"type": "object", "required": ["result_id", "model_version", "cluster_id", "anomaly_signal"]},
+        "context": {"type": "object", "required": ["ioc_status", "observation_count", "freshness_signal", "frequency_signal"]}
+      }
+    },
+    "priority": {
+      "type": "object",
+      "required": ["score", "level", "policy_version", "validation_status", "weights", "component_points"],
+      "properties": {
+        "score": {"type": "number", "minimum": 0, "maximum": 100},
+        "level": {"enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]},
+        "policy_version": {"type": "string"},
+        "validation_status": {"const": "NOT_FOR_RESEARCH_CLAIMS"},
+        "weights": {"type": "object"},
+        "component_points": {"type": "object"},
+        "override_applied": {"type": ["object", "null"]}
+      }
+    },
+    "calculation_latency_ms": {"type": "number", "minimum": 0},
+    "prioritized_at_epoch_ms": {"type": "integer"}
+  }
+}

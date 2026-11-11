@@ -1,10 +1,10 @@
-# tesis-soc-lab — MVP 0.5.0
+# tesis-soc-lab — MVP 0.6.0
 
-**Random Forest + Mini-Batch K-Means en paralelo sobre el mismo IoC normalizado y el mismo feature schema 0.4.1.**
+**Motor híbrido de priorización explicable sobre Wazuh + Random Forest + Mini-Batch K-Means + contexto del IoC.**
 
-MVP 0.5 es acumulativo sobre MVP 0.4.1. No elimina Wazuh, Kafka, PostgreSQL ni resultados históricos.
+MVP 0.6 es acumulativo sobre MVP 0.5. No elimina Wazuh, Kafka, PostgreSQL, RF, MBK ni resultados históricos.
 
-> RF y MBK continúan siendo **engineering seeds**. Sus métricas sintéticas y señales no son resultados de tesis. Ambos artefactos usan `validation_status=NOT_FOR_RESEARCH_CLAIMS`.
+> RF/MBK siguen siendo **engineering seeds** y la política de prioridad es una **engineering policy**. Modelos, pesos, umbrales y scores usan `validation_status=NOT_FOR_RESEARCH_CLAIMS`.
 
 ## Arquitectura
 
@@ -13,74 +13,87 @@ Wazuh -> soc.alerts.raw -> Normalizer -> soc.ioc.normalized
                                       -> PostgreSQL
 
 soc.ioc.normalized
-  ├──> Feature Extractor 0.4.1 -> Random Forest rf-0.1.1 -> soc.ml.scored
-  │                               -> ml_results
-  │
-  └──> Feature Extractor 0.4.1 -> StandardScaler -> Mini-Batch K-Means mbk-0.1.0
-                                  -> cluster_results
-                                  -> soc.ml.clustered
+  ├──> Feature Extractor 0.4.1 -> Random Forest -> soc.ml.scored
+  └──> Feature Extractor 0.4.1 -> Mini-Batch K-Means -> soc.ml.clustered
+                                                    |
+                                                    v
+                                            Priority Engine
+                                            /   |   |   \
+                                       Wazuh   RF  MBK  contexto
+                                                    |
+                                                    v
+                                            priority_results
+                                                    |
+                                                    v
+                                         soc.alerts.prioritized
 ```
 
-Los dos `feature_extractor.py` son copias byte-a-byte y `test-cluster` verifica que no diverjan.
+## Política inicial
 
-## Mini-Batch K-Means
-
-Modelo semilla:
+`priority-0.1.0-engineering`:
 
 ```text
-model_version = mbk-0.1.0-engineering-seed
-algorithm = MiniBatchKMeans
-n_clusters = 4
-feature_schema_version = 0.4.1
-validation_status = NOT_FOR_RESEARCH_CLAIMS
+Wazuh severity      30 %
+RF probability      35 %
+MBK anomaly signal  20 %
+IoC freshness       10 %
+IoC frequency        5 %
 ```
 
-Antes del clustering se aplica `StandardScaler` para evitar que las features de mayor escala dominen la distancia euclídea.
+Score:
 
-La salida incluye:
+```text
+priority_score = sum(component_points)   # 0..100
+```
 
-- `cluster_id`;
-- `distance_to_centroid`;
-- `anomaly_signal`;
-- versión del modelo;
-- versión del feature schema;
-- vector de features;
-- latencia de inferencia.
+Niveles:
 
-`anomaly_signal = min(distance_to_centroid / p95_seed, 1.0)`.
+```text
+LOW      < 40
+MEDIUM   >= 40
+HIGH     >= 60
+CRITICAL >= 80
+```
 
-**No es una probabilidad de ataque.** Es una escala de ingeniería de alejamiento respecto del centroide usando el p95 de distancias del dataset semilla como referencia.
+La severidad Wazuh se normaliza usando su rango 0–16. `freshness_signal` representa vigencia temporal y `frequency_signal` recurrencia del mismo IoC. Ninguna de ellas representa probabilidad de ataque.
 
-## Uso sobre el stack 0.4.1
+Para `WHITELISTED` y `REVOKED` existe un cap auditable de 20 puntos en esta política de ingeniería.
+
+## Sincronización RF + MBK
+
+El Priority Engine consume `soc.ml.clustered` como disparador y consulta PostgreSQL para recuperar el resultado Random Forest del mismo `trace_id`, `ioc_id` y feature schema. De este modo no se fusionan accidentalmente resultados de eventos o versiones distintas.
+
+## Uso sobre el stack 0.5
 
 No borres contenedores ni volúmenes. Extrae este ZIP y ejecuta:
 
 ```powershell
-python soclab.py test-cluster
+python soclab.py test-priority
 python soclab.py platform-up
 python soclab.py status
-python soclab.py cluster-model-info
-python soclab.py cluster-logs
-python soclab.py cluster-test
-python soclab.py cluster-peek
-python soclab.py kafka-peek --topic soc.ml.clustered --tail 3
+python soclab.py priority-policy-info
+python soclab.py priority-logs
+python soclab.py priority-test
+python soclab.py priority-peek
+python soclab.py kafka-peek --topic soc.alerts.prioritized --tail 3
 ```
 
-También puedes volver a comprobar RF:
+También puedes repetir las ramas previas:
 
 ```powershell
 python soclab.py ml-test
+python soclab.py cluster-test
 ```
 
 ## Criterios de aceptación
 
-### 1. Pruebas locales
+### 1. Política
 
 ```powershell
-python soclab.py test-cluster
+python soclab.py test-priority
 ```
 
-Debe terminar con **5 tests OK**, incluyendo comparación hash del feature extractor RF/MBK.
+Debe terminar con **7 tests OK**.
 
 ### 2. Plataforma
 
@@ -93,68 +106,79 @@ Debe mostrar:
 ```text
 [OK] Random Forest scorer is running
 [OK] Mini-Batch K-Means clusterer is running
-[OK] Topic soc.ml.clustered: retention 7 d
+[OK] Hybrid priority engine is running
+[OK] Topic soc.alerts.prioritized: retention 7 d
 ```
 
-### 3. Modelo
+### 3. Política activa
 
 ```powershell
-python soclab.py cluster-model-info
+python soclab.py priority-policy-info
 ```
 
-Debe mostrar `mbk-0.1.0-engineering-seed`, feature schema 0.4.1 y `NOT_FOR_RESEARCH_CLAIMS`.
+Debe mostrar `priority-0.1.0-engineering` y `NOT_FOR_RESEARCH_CLAIMS`.
 
 ### 4. E2E
 
 ```powershell
-python soclab.py cluster-test
+python soclab.py priority-test
 ```
 
-Criterio principal:
+Criterios principales:
 
 ```text
-[OK] End-to-end Mini-Batch K-Means clustering verified.
-```
-
-Idealmente también:
-
-```text
-[OK] Same IoC/trace produced both RF and MBK analytical signals.
+[OK] Hybrid priority calculation verified.
+[OK] Priority score is explainable as the sum of versioned components.
+[OK] Same IoC/trace links Wazuh, Random Forest, MBK and the final priority decision.
 ```
 
 ### 5. Persistencia y Kafka
 
 ```powershell
-python soclab.py cluster-peek
-python soclab.py kafka-peek --topic soc.ml.clustered --tail 3
+python soclab.py priority-peek
+python soclab.py kafka-peek --topic soc.alerts.prioritized --tail 3
+```
+
+## Persistencia
+
+MVP 0.6 agrega:
+
+- `priority_policies`: registro versionado de políticas;
+- `priority_results`: score, nivel, señales, referencias RF/MBK y explicación;
+- `v_priority_latest`: última prioridad por IoC.
+
+La cadena de trazabilidad queda:
+
+```text
+wazuh_event_id
+  -> trace_id
+  -> ioc_id
+  -> rf_result_id
+  -> cluster_result_id
+  -> priority_result_id
+  -> policy_version
 ```
 
 ## Evidencia académica
 
-- Baseline validada: `docs/evidence/MVP-0.4.1-validated-2026-11-07.md`.
-- Plantilla nueva: `docs/evidence/MVP-0.5-evidence-template.md`.
-- Decisión técnica: `docs/adr/ADR-0008-mini-batch-kmeans-engineering-seed.md`.
-- Contrato: `docs/contracts/ml-clustered-v0.5.schema.json`.
+- Baseline: `docs/evidence/MVP-0.5-validated-2026-11-07.md`.
+- Plantilla 0.6: `docs/evidence/MVP-0.6-evidence-template.md`.
+- Decisión técnica: `docs/adr/ADR-0009-explainable-hybrid-priority-policy.md`.
+- Contrato: `docs/contracts/alert-prioritized-v0.6.schema.json`.
+- Política: `docs/contracts/priority-policy-v0.6.json`.
 
 ## Importante para la tesis
 
-No usar como resultados científicos:
+No afirmar todavía que:
 
-- `engineering_silhouette` del seed;
-- `cluster_id` como significado semántico fijo;
-- `anomaly_signal` como probabilidad de ataque;
-- latencias individuales como p95 final.
+- 30/35/20/10/5 son pesos óptimos;
+- 40/60/80 son umbrales calibrados;
+- `priority_score` es probabilidad de ataque;
+- un score HIGH/CRITICAL demuestra eficacia clínica/operacional;
+- una latencia individual demuestra reducción de MTTD o MTTR.
 
-La validación científica de MBK se realizará después con el corpus experimental definido, cálculo formal de Silhouette/estabilidad y comparación reproducible.
+Esos parámetros deberán justificarse/calibrarse durante la validación experimental.
 
 ## Siguiente incremento
 
-MVP 0.6 fusionará:
-
-```text
-Wazuh rule level
-+ RF malicious_probability
-+ MBK anomaly_signal
-+ vigencia / contexto del IoC
--> priority_score + LOW/MEDIUM/HIGH/CRITICAL
-```
+MVP 0.7 incorporará la consola/API Human-in-the-Loop para que el analista pueda revisar la cola priorizada, validar/descartar/escalar y aprobar/rechazar respuestas antes de conectar Shuffle SOAR.
