@@ -3,6 +3,7 @@
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2: Wazuh alerts -> project-owned bridge -> Apache Kafka.
+MVP 0.2.2: Docker Desktop pause-state recovery for the platform stack.
 
 The helper intentionally keeps Wazuh as the L1 SIEM/correlation boundary. Kafka is
 added after Wazuh correlation and is not placed in front of agent ingestion.
@@ -152,6 +153,24 @@ def project_paused_containers(project: str) -> list[str]:
         check=False,
     )
     return [x.strip() for x in cp.stdout.splitlines() if x.strip()]
+
+
+def unpause_project(project: str, title: str) -> int:
+    """Safely unpause every paused container in a Compose project."""
+    resumed = 0
+    paused = project_paused_containers(project)
+    if not paused:
+        print(f"[OK] {title}: no paused containers")
+        return resumed
+    print(f"Resuming {title}: {', '.join(paused)}")
+    for name in paused:
+        cp = run_capture(["docker", "unpause", name], check=False)
+        if cp.returncode == 0:
+            resumed += 1
+            print(f"[OK] resumed {name}")
+        else:
+            print(f"[WARN] could not resume {name}: {cp.stdout.strip()}")
+    return resumed
 
 
 def preflight_pipeline() -> list[str]:
@@ -482,6 +501,10 @@ def kafka_up(_: argparse.Namespace) -> int:
     print(f"[OK] Discovered Wazuh alert volume: {volume}")
     write_platform_runtime_env(volume)
 
+    # Docker Desktop may preserve an older Compose project in the paused state.
+    # `docker compose up` cannot start a paused container, so recover it first.
+    unpause_project(PLATFORM_PROJECT, "Kafka + ingest bridge")
+
     cmd = platform_compose_base() + ["up", "-d", "--build"]
     run(cmd, cwd=PLATFORM)
 
@@ -654,19 +677,12 @@ def kafka_down(_: argparse.Namespace) -> int:
 
 def resume(_: argparse.Namespace) -> int:
     resumed = 0
-    for project, title in ((WAZUH_PROJECT, "Wazuh central"), (AGENT_PROJECT, "Wazuh lab agent")):
-        paused = project_paused_containers(project)
-        if not paused:
-            print(f"[OK] {title}: no paused containers")
-            continue
-        print(f"Resuming {title}: {', '.join(paused)}")
-        for name in paused:
-            cp = run_capture(["docker", "unpause", name], check=False)
-            if cp.returncode == 0:
-                resumed += 1
-                print(f"[OK] resumed {name}")
-            else:
-                print(f"[WARN] could not resume {name}: {cp.stdout.strip()}")
+    for project, title in (
+        (WAZUH_PROJECT, "Wazuh central"),
+        (AGENT_PROJECT, "Wazuh lab agent"),
+        (PLATFORM_PROJECT, "Kafka + ingest bridge"),
+    ):
+        resumed += unpause_project(project, title)
     if resumed:
         print(f"[OK] Resumed {resumed} container(s).")
     return 0
@@ -676,9 +692,12 @@ def status(_: argparse.Namespace) -> int:
     print_project_status(WAZUH_PROJECT, "Wazuh central")
     print_project_status(AGENT_PROJECT, "Wazuh lab agent")
     print_project_status(PLATFORM_PROJECT, "Kafka + ingest bridge")
-    paused = project_paused_containers(WAZUH_PROJECT) + project_paused_containers(AGENT_PROJECT)
-    if paused:
+    paused_wazuh = project_paused_containers(WAZUH_PROJECT) + project_paused_containers(AGENT_PROJECT)
+    paused_platform = project_paused_containers(PLATFORM_PROJECT)
+    if paused_wazuh:
         print("\n[WARN] Paused Wazuh containers detected. Run `python soclab.py resume` before end-to-end tests.")
+    if paused_platform:
+        print(f"[WARN] Paused platform containers detected: {', '.join(paused_platform)}. `kafka-up` 0.2.2 will unpause them automatically, or run `python soclab.py resume`.")
     if container_state(BRIDGE_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Ingest bridge is not stable. Run `python soclab.py bridge-logs`.")
     return 0
@@ -741,7 +760,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2.1")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2.2")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -750,7 +769,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("agent", help="Patch/start the Wazuh lab agent").set_defaults(func=agent)
     sub.add_parser("generate", help="Append a controlled synthetic SSH failure log").set_defaults(func=generate)
     sub.add_parser("status", help="Show Wazuh, agent and platform container status").set_defaults(func=status)
-    sub.add_parser("resume", help="Unpause Wazuh central and lab-agent containers").set_defaults(func=resume)
+    sub.add_parser("resume", help="Unpause Wazuh, lab-agent and Kafka/bridge containers").set_defaults(func=resume)
 
     lp = sub.add_parser("logs", help="Show central Wazuh compose logs")
     lp.add_argument("service", nargs="?", help="Optional compose service name")

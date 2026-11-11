@@ -29,3 +29,14 @@ Hotfix after first Windows/Docker Desktop integration test.
 - No schema, topic, retention, or Wazuh version changes.
 - Added `python soclab.py resume` to unpause Wazuh central and lab-agent containers safely.
 - `status` now warns when paused Wazuh containers or an unstable bridge are detected.
+
+
+## 0.2.2 - 2026-11-04
+
+Docker Desktop pause-state recovery hotfix.
+
+- `kafka-up` now detects and unpauses paused `soclab-platform` containers before invoking Docker Compose.
+- `resume` now covers all three Compose projects: Wazuh central, Wazuh lab agent, and Kafka + ingest bridge.
+- `status` now reports paused platform containers explicitly and points to the recovery command.
+- Preserves Kafka data, Wazuh data, registered agents, topic retention, and event-envelope schema.
+- No destructive `down -v` or volume migration is required.

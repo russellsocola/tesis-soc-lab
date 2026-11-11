@@ -318,3 +318,20 @@ python soclab.py status
 ```
 
 `resume` only unpauses containers belonging to the `soclab-wazuh` and `soclab-agent` Compose projects; it does not recreate containers or delete data.
+
+
+## MVP 0.2.2 pause-state recovery
+
+Docker Desktop can leave Compose containers in the `Paused` state after a host or Docker Desktop pause. A paused Kafka container cannot be started by `docker compose up`; Docker returns `cannot start a paused container, try unpause instead`.
+
+Version 0.2.2 handles this automatically. `python soclab.py kafka-up` first unpauses any paused `soclab-platform` containers and then rebuilds/reconciles the platform stack. `python soclab.py resume` can also be used explicitly and now covers Wazuh, the laboratory agent, Kafka, and the ingest bridge. No volumes are deleted.
+
+Recommended recovery sequence:
+
+```powershell
+python soclab.py status
+python soclab.py kafka-up
+python soclab.py status
+python soclab.py bridge-logs
+python soclab.py kafka-test
+```
