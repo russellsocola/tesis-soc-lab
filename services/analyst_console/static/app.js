@@ -1,0 +1,98 @@
+const $ = (id) => document.getElementById(id);
+let selectedId = null;
+let latestItems = [];
+
+const fmt = (n, digits=2) => n === null || n === undefined ? '–' : Number(n).toFixed(digits);
+const when = (v) => v ? new Date(v).toLocaleString() : '–';
+const esc = (s) => String(s ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const data = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+  return data;
+}
+
+function saveAnalyst(){ localStorage.setItem('soclab.analyst', $('analyst').value.trim() || 'analyst-lab'); }
+$('analyst').value = localStorage.getItem('soclab.analyst') || 'analyst-lab';
+$('analyst').addEventListener('change', saveAnalyst);
+
+async function loadStats(){
+  const s = await api('/api/stats');
+  $('criticalCount').textContent=s.critical; $('highCount').textContent=s.high;
+  $('mediumCount').textContent=s.medium; $('lowCount').textContent=s.low; $('newCount').textContent=s.new_count;
+}
+
+async function loadQueue(){
+  const q = new URLSearchParams();
+  if ($('priorityFilter').value) q.set('priority',$('priorityFilter').value);
+  if ($('statusFilter').value) q.set('status',$('statusFilter').value);
+  q.set('limit','100');
+  const data = await api('/api/alerts?'+q.toString()); latestItems=data.items;
+  const body=$('queueBody');
+  if(!latestItems.length){body.innerHTML='<tr><td colspan="8" class="empty">No hay alertas para este filtro.</td></tr>';return;}
+  body.innerHTML=latestItems.map(x=>`<tr data-id="${x.result_id}" class="${x.result_id===selectedId?'selected':''}">
+    <td><span class="badge ${x.priority_level}">${x.priority_level}</span></td>
+    <td><b>${fmt(x.priority_score)}</b></td><td class="ioc-value">${esc(x.normalized_value)}</td>
+    <td title="${esc(x.rule_description)}">${esc(x.wazuh_rule_level)} · ${esc((x.rule_description||'').slice(0,28))}</td>
+    <td>${fmt(Number(x.rf_probability)*100,1)}%</td><td>${fmt(Number(x.mbk_anomaly_signal)*100,1)}%</td>
+    <td><span class="badge status">${esc(x.workflow_status)}</span></td><td>${when(x.prioritized_at)}</td></tr>`).join('');
+  body.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click',()=>openDetail(tr.dataset.id)));
+}
+
+function componentRow(name, points, max){ const pct=Math.min(100, Number(points)/max*100); return `<div class="component"><span>${name}</span><div class="bar"><i style="width:${pct}%"></i></div><b>${fmt(points)}</b></div>`; }
+
+function actionButtons(status){
+  const defs={
+    VALIDATE:['Validar',''], ESCALATE:['Escalar','warn'], REQUEST_RESPONSE:['Solicitar respuesta','secondary'],
+    MARK_FALSE_POSITIVE:['Falso positivo','danger'], REOPEN:['Reabrir','secondary']
+  };
+  const allowed={
+    NEW:['VALIDATE','ESCALATE','REQUEST_RESPONSE','MARK_FALSE_POSITIVE'],
+    VALIDATED:['ESCALATE','REQUEST_RESPONSE','MARK_FALSE_POSITIVE'],
+    ESCALATED:['VALIDATE','REQUEST_RESPONSE','MARK_FALSE_POSITIVE'],
+    RESPONSE_REQUESTED:['VALIDATE','ESCALATE','MARK_FALSE_POSITIVE'],
+    FALSE_POSITIVE:['REOPEN']
+  };
+  return (allowed[status]||[]).map(a=>`<button class="${defs[a][1]}" data-action="${a}">${defs[a][0]}</button>`).join('');
+}
+
+async function openDetail(id){
+  selectedId=id; await loadQueue();
+  const d=await api('/api/alerts/'+id); const a=d.alert; const p=a.result_payload||{};
+  const inp=p.inputs||{}; const pr=p.priority||{}; const comp=pr.component_points||a.component_scores||{};
+  const actions=d.actions||[];
+  $('detailPanel').innerHTML=`<div class="detail-content">
+    <div class="detail-top"><div><span class="badge ${a.priority_level}">${a.priority_level}</span><div class="ioc-value">${esc(a.normalized_value)}</div><small>${esc(a.ioc_type)} · ${esc(a.trace_id)}</small></div><div class="score">${fmt(a.priority_score)}</div></div>
+    <section class="section"><h3>Señales analíticas</h3><div class="signal-grid">
+      <div class="signal"><span>Wazuh level</span><b>${a.wazuh_rule_level}</b></div>
+      <div class="signal"><span>RF malicious</span><b>${fmt(Number(a.rf_probability)*100,2)}%</b></div>
+      <div class="signal"><span>MBK anomaly</span><b>${fmt(Number(a.mbk_anomaly_signal)*100,2)}%</b></div>
+      <div class="signal"><span>IoC status</span><b>${esc(a.ioc_status)}</b></div>
+    </div></section>
+    <section class="section"><h3>Explicación del score</h3><div class="components">
+      ${componentRow('Wazuh',comp.wazuh||0,30)}${componentRow('Random Forest',comp.random_forest||0,35)}${componentRow('MBK',comp.mini_batch_kmeans||0,20)}${componentRow('Frescura',comp.freshness||0,10)}${componentRow('Frecuencia',comp.frequency||0,5)}
+    </div><p style="margin-top:9px;color:var(--muted);font-size:11px">Política: ${esc(a.policy_version)} · cálculo ${fmt(a.calculation_latency_ms,4)} ms</p></section>
+    <section class="section action-box"><h3>Human-in-the-Loop · <span class="badge status">${esc(a.workflow_status)}</span></h3>
+      <textarea id="actionNote" maxlength="1200" placeholder="Justificación / nota del analista (recomendado)"></textarea>
+      <div class="action-buttons">${actionButtons(a.workflow_status)}</div><p id="actionMsg" style="font-size:11px;margin-top:8px;color:var(--muted)">MVP 0.7 registra intención humana; no ejecuta SOAR.</p></section>
+    <section class="section"><h3>Historial de decisiones</h3><div class="history">${actions.length?actions.map(x=>`<div class="history-item"><b>${esc(x.action_type)} · ${esc(x.analyst_alias)}</b><small>${esc(x.status_before)} → ${esc(x.status_after)} · ${when(x.action_at)}</small>${x.note?`<small>${esc(x.note)}</small>`:''}</div>`).join(''):'<p style="color:var(--muted);font-size:12px">Sin acciones registradas.</p>'}</div></section>
+  </div>`;
+  document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>submitAction(id,b.dataset.action)));
+}
+
+async function submitAction(id, action){
+  saveAnalyst(); const msg=$('actionMsg');
+  try{
+    const payload={action_type:action, analyst_alias:$('analyst').value.trim()||'analyst-lab', note:$('actionNote').value.trim()||null};
+    await api(`/api/alerts/${id}/actions`,{method:'POST',body:JSON.stringify(payload)});
+    msg.className='ok';msg.textContent='Decisión registrada con trazabilidad.';
+    await Promise.all([loadStats(),loadQueue()]); await openDetail(id);
+  }catch(e){msg.className='error';msg.textContent=e.message;}
+}
+
+async function refresh(){
+  try{await Promise.all([loadStats(),loadQueue()]); if(selectedId) await openDetail(selectedId);}catch(e){$('queueBody').innerHTML=`<tr><td colspan="8" class="empty error">${esc(e.message)}</td></tr>`;}
+}
+$('refreshBtn').addEventListener('click',refresh); $('priorityFilter').addEventListener('change',refresh); $('statusFilter').addEventListener('change',refresh);
+refresh(); setInterval(()=>{if(!document.hidden) Promise.all([loadStats(),loadQueue()]).catch(()=>{});},15000);

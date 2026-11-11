@@ -70,6 +70,7 @@ services:
       - ./postgres/002_ml_schema.sql:/docker-entrypoint-initdb.d/002_ml_schema.sql:ro
       - ./postgres/003_cluster_schema.sql:/docker-entrypoint-initdb.d/003_cluster_schema.sql:ro
       - ./postgres/004_priority_schema.sql:/docker-entrypoint-initdb.d/004_priority_schema.sql:ro
+      - ./postgres/005_hitl_schema.sql:/docker-entrypoint-initdb.d/005_hitl_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soclab} -d ${POSTGRES_DB:-soclab}"]
       interval: 5s
@@ -172,6 +173,31 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  analyst-console:
+    profiles: ["console"]
+    build:
+      context: ../../services/analyst_console
+      args:
+        FASTAPI_VERSION: ${FASTAPI_VERSION:-0.162.0}
+        UVICORN_VERSION: ${UVICORN_VERSION:-0.54.0}
+        PSYCOPG_VERSION: ${PSYCOPG_VERSION:-3.3.6}
+    container_name: soclab-analyst-console
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
+      SOC_CONSOLE_SECURITY_MODE: LAB_ONLY_NO_AUTH
+    ports:
+      - "127.0.0.1:${ANALYST_CONSOLE_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).read()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 8s
+    depends_on:
       postgres:
         condition: service_healthy
 

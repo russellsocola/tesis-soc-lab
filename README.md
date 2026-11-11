@@ -1,99 +1,120 @@
-# tesis-soc-lab — MVP 0.6.0
+# tesis-soc-lab — MVP 0.7.0
 
-**Motor híbrido de priorización explicable sobre Wazuh + Random Forest + Mini-Batch K-Means + contexto del IoC.**
+**SOC Analyst Console + Human-in-the-Loop auditable sobre la cola priorizada del MVP 0.6.**
 
-MVP 0.6 es acumulativo sobre MVP 0.5. No elimina Wazuh, Kafka, PostgreSQL, RF, MBK ni resultados históricos.
+MVP 0.7 es acumulativo. No elimina Wazuh, Kafka, PostgreSQL, RF, MBK ni el Priority Engine.
 
-> RF/MBK siguen siendo **engineering seeds** y la política de prioridad es una **engineering policy**. Modelos, pesos, umbrales y scores usan `validation_status=NOT_FOR_RESEARCH_CLAIMS`.
+> Seguridad de laboratorio: la consola usa `LAB_ONLY_NO_AUTH`, se publica solo en `127.0.0.1` y **no ejecuta acciones SOAR**. La autenticación/RBAC y la orquestación con Shuffle quedan fuera de este incremento.
 
 ## Arquitectura
 
 ```text
-Wazuh -> soc.alerts.raw -> Normalizer -> soc.ioc.normalized
-                                      -> PostgreSQL
-
-soc.ioc.normalized
-  ├──> Feature Extractor 0.4.1 -> Random Forest -> soc.ml.scored
-  └──> Feature Extractor 0.4.1 -> Mini-Batch K-Means -> soc.ml.clustered
-                                                    |
-                                                    v
-                                            Priority Engine
-                                            /   |   |   \
-                                       Wazuh   RF  MBK  contexto
-                                                    |
-                                                    v
-                                            priority_results
-                                                    |
-                                                    v
-                                         soc.alerts.prioritized
+Wazuh -> Kafka -> Normalizer -> IoC
+                         |-> Random Forest
+                         |-> Mini-Batch K-Means
+                                   |
+                              Priority Engine
+                                   |
+                         soc.alerts.prioritized
+                                   |
+                              PostgreSQL
+                                   |
+                        SOC Analyst Console
+                        http://localhost:8080
+                                   |
+                     Human-in-the-Loop actions
+                  VALIDATE / FALSE POSITIVE
+                  ESCALATE / REQUEST RESPONSE
+                                   |
+                          analyst_actions
 ```
 
-## Política inicial
+## Workflow HITL
 
-`priority-0.1.0-engineering`:
+Política de flujo: `hitl-0.1.0-lab`.
+
+Estados:
+
+- `NEW`
+- `VALIDATED`
+- `FALSE_POSITIVE`
+- `ESCALATED`
+- `RESPONSE_REQUESTED`
+
+Acciones:
+
+- `VALIDATE`
+- `MARK_FALSE_POSITIVE`
+- `ESCALATE`
+- `REQUEST_RESPONSE`
+- `REOPEN` (solo desde `FALSE_POSITIVE`)
+
+`REQUEST_RESPONSE` significa **intención humana registrada**. En 0.7 no se ejecuta bloqueo, aislamiento, firewall ni playbook.
+
+## API
+
+El servicio `soclab-analyst-console` expone únicamente en localhost:
 
 ```text
-Wazuh severity      30 %
-RF probability      35 %
-MBK anomaly signal  20 %
-IoC freshness       10 %
-IoC frequency        5 %
+GET  /api/health
+GET  /api/stats
+GET  /api/alerts
+GET  /api/alerts/{priority_result_id}
+POST /api/alerts/{priority_result_id}/actions
 ```
 
-Score:
+La interfaz web consume la misma API, por lo que UI y persistencia usan un único contrato operacional.
+
+## Persistencia
+
+MVP 0.7 agrega la migración `005_hitl_schema.sql`:
+
+- `alert_cases`: estado actual del caso por `priority_result_id`;
+- `analyst_actions`: historial de decisiones; la API 0.7 solo inserta nuevos eventos;
+- `v_analyst_queue`: cola priorizada enriquecida con estado HITL.
+
+Trazabilidad:
 
 ```text
-priority_score = sum(component_points)   # 0..100
+wazuh_event_id
+ -> trace_id
+ -> ioc_id
+ -> rf_result_id
+ -> cluster_result_id
+ -> priority_result_id
+ -> case_id
+ -> analyst action_id
+ -> workflow_version
 ```
 
-Niveles:
+## Uso sobre MVP 0.6
 
-```text
-LOW      < 40
-MEDIUM   >= 40
-HIGH     >= 60
-CRITICAL >= 80
-```
-
-La severidad Wazuh se normaliza usando su rango 0–16. `freshness_signal` representa vigencia temporal y `frequency_signal` recurrencia del mismo IoC. Ninguna de ellas representa probabilidad de ataque.
-
-Para `WHITELISTED` y `REVOKED` existe un cap auditable de 20 puntos en esta política de ingeniería.
-
-## Sincronización RF + MBK
-
-El Priority Engine consume `soc.ml.clustered` como disparador y consulta PostgreSQL para recuperar el resultado Random Forest del mismo `trace_id`, `ioc_id` y feature schema. De este modo no se fusionan accidentalmente resultados de eventos o versiones distintas.
-
-## Uso sobre el stack 0.5
-
-No borres contenedores ni volúmenes. Extrae este ZIP y ejecuta:
+No borres contenedores ni volúmenes.
 
 ```powershell
-python soclab.py test-priority
+python soclab.py test-console
 python soclab.py platform-up
 python soclab.py status
-python soclab.py priority-policy-info
-python soclab.py priority-logs
-python soclab.py priority-test
-python soclab.py priority-peek
-python soclab.py kafka-peek --topic soc.alerts.prioritized --tail 3
+python soclab.py console-test
+python soclab.py console-open
+python soclab.py analyst-actions
 ```
 
-También puedes repetir las ramas previas:
+También puedes abrir manualmente:
 
-```powershell
-python soclab.py ml-test
-python soclab.py cluster-test
+```text
+http://localhost:8080
 ```
 
 ## Criterios de aceptación
 
-### 1. Política
+### 1. Workflow local
 
 ```powershell
-python soclab.py test-priority
+python soclab.py test-console
 ```
 
-Debe terminar con **7 tests OK**.
+Debe finalizar con **7 tests OK**.
 
 ### 2. Plataforma
 
@@ -101,84 +122,59 @@ Debe terminar con **7 tests OK**.
 python soclab.py platform-up
 ```
 
-Debe mostrar:
+Debe incluir:
 
 ```text
-[OK] Random Forest scorer is running
-[OK] Mini-Batch K-Means clusterer is running
 [OK] Hybrid priority engine is running
-[OK] Topic soc.alerts.prioritized: retention 7 d
+[OK] SOC Analyst Console is healthy at http://localhost:8080
 ```
 
-### 3. Política activa
+### 3. Smoke E2E API + auditoría
 
 ```powershell
-python soclab.py priority-policy-info
+python soclab.py console-test
 ```
 
-Debe mostrar `priority-0.1.0-engineering` y `NOT_FOR_RESEARCH_CLAIMS`.
-
-### 4. E2E
-
-```powershell
-python soclab.py priority-test
-```
-
-Criterios principales:
+Debe finalizar con:
 
 ```text
-[OK] Hybrid priority calculation verified.
-[OK] Priority score is explainable as the sum of versioned components.
-[OK] Same IoC/trace links Wazuh, Random Forest, MBK and the final priority decision.
+[OK] Analyst Console API retrieved the prioritized alert.
+[OK] Human-in-the-Loop decision persisted with audit trail.
+[OK] Same priority_result_id links the analytical decision to the analyst audit event.
 ```
 
-### 5. Persistencia y Kafka
+El `VALIDATE` generado por `console-test` es una prueba automatizada del software, **no una decisión humana real**.
+
+### 4. Validación manual
 
 ```powershell
-python soclab.py priority-peek
-python soclab.py kafka-peek --topic soc.alerts.prioritized --tail 3
+python soclab.py console-open
 ```
 
-## Persistencia
+En la UI:
 
-MVP 0.6 agrega:
+1. revisar la cola `LOW/MEDIUM/HIGH/CRITICAL`;
+2. abrir una alerta;
+3. observar Wazuh, RF, MBK y descomposición del score;
+4. escribir una nota;
+5. ejecutar una acción HITL;
+6. confirmar que aparece en el historial;
+7. ejecutar `python soclab.py analyst-actions` para verificar la auditoría en PostgreSQL.
 
-- `priority_policies`: registro versionado de políticas;
-- `priority_results`: score, nivel, señales, referencias RF/MBK y explicación;
-- `v_priority_latest`: última prioridad por IoC.
+## Alcance de seguridad
 
-La cadena de trazabilidad queda:
+MVP 0.7 **no debe desplegarse fuera del sandbox local** sin añadir como mínimo autenticación, autorización/RBAC, TLS adecuado, gestión de secretos, protección CSRF/sesiones, auditoría de identidad fuerte y hardening de red.
 
-```text
-wazuh_event_id
-  -> trace_id
-  -> ioc_id
-  -> rf_result_id
-  -> cluster_result_id
-  -> priority_result_id
-  -> policy_version
-```
+El alias del analista en esta versión es una etiqueta de laboratorio, no una identidad autenticada.
 
 ## Evidencia académica
 
-- Baseline: `docs/evidence/MVP-0.5-validated-2026-11-07.md`.
-- Plantilla 0.6: `docs/evidence/MVP-0.6-evidence-template.md`.
-- Decisión técnica: `docs/adr/ADR-0009-explainable-hybrid-priority-policy.md`.
-- Contrato: `docs/contracts/alert-prioritized-v0.6.schema.json`.
-- Política: `docs/contracts/priority-policy-v0.6.json`.
-
-## Importante para la tesis
-
-No afirmar todavía que:
-
-- 30/35/20/10/5 son pesos óptimos;
-- 40/60/80 son umbrales calibrados;
-- `priority_score` es probabilidad de ataque;
-- un score HIGH/CRITICAL demuestra eficacia clínica/operacional;
-- una latencia individual demuestra reducción de MTTD o MTTR.
-
-Esos parámetros deberán justificarse/calibrarse durante la validación experimental.
+- Baseline validada: `docs/evidence/MVP-0.6-validated-2026-11-07.md`.
+- Plantilla 0.7: `docs/evidence/MVP-0.7-evidence-template.md`.
+- Arquitectura: `docs/architecture/MVP-0.7.md`.
+- ADR: `docs/adr/ADR-0010-human-in-the-loop-console.md`.
+- Contrato: `docs/contracts/analyst-action-v0.7.schema.json`.
 
 ## Siguiente incremento
 
-MVP 0.7 incorporará la consola/API Human-in-the-Loop para que el analista pueda revisar la cola priorizada, validar/descartar/escalar y aprobar/rechazar respuestas antes de conectar Shuffle SOAR.
+MVP 0.8 conectará Shuffle SOAR a **solicitudes de respuesta controladas**, manteniendo Human-in-the-Loop antes de cualquier acción disruptiva y usando acciones simuladas/temporales en el laboratorio.

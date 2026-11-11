@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SOC Lab analyst action v0.7",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action_id",
+    "priority_result_id",
+    "analyst_alias",
+    "action_type",
+    "status_before",
+    "status_after",
+    "workflow_version",
+    "soar_executed"
+  ],
+  "properties": {
+    "action_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "priority_result_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "analyst_alias": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "action_type": {
+      "enum": [
+        "VALIDATE",
+        "MARK_FALSE_POSITIVE",
+        "ESCALATE",
+        "REQUEST_RESPONSE",
+        "REOPEN"
+      ]
+    },
+    "status_before": {
+      "enum": [
+        "NEW",
+        "VALIDATED",
+        "FALSE_POSITIVE",
+        "ESCALATED",
+        "RESPONSE_REQUESTED"
+      ]
+    },
+    "status_after": {
+      "enum": [
+        "NEW",
+        "VALIDATED",
+        "FALSE_POSITIVE",
+        "ESCALATED",
+        "RESPONSE_REQUESTED"
+      ]
+    },
+    "workflow_version": {
+      "const": "hitl-0.1.0-lab"
+    },
+    "note": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 1200
+    },
+    "soar_executed": {
+      "const": false
+    }
+  }
+}

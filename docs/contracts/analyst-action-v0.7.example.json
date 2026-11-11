@@ -1,0 +1,11 @@
+{
+  "action_id": "11111111-2222-4333-8444-555555555555",
+  "priority_result_id": "276d453a-f604-5080-90d5-4083ff13463d",
+  "analyst_alias": "analyst-lab",
+  "action_type": "VALIDATE",
+  "status_before": "NEW",
+  "status_after": "VALIDATED",
+  "workflow_version": "hitl-0.1.0-lab",
+  "note": "Evento revisado; requiere seguimiento.",
+  "soar_executed": false
+}

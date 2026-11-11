@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.6.0.
+"""SOC Lab incremental bootstrap CLI — MVP 0.7.0.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
@@ -7,6 +7,7 @@ MVP 0.3.1: normalized IoCs -> PostgreSQL + Kafka.
 MVP 0.4.1: feature-semantics hardening + Random Forest engineering scoring.
 MVP 0.5.0: Mini-Batch K-Means engineering clustering signal.
 MVP 0.6.0: explainable hybrid priority engine (Wazuh + RF + MBK + context).
+MVP 0.7.0: localhost SOC Analyst Console + auditable Human-in-the-Loop workflow.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -27,6 +28,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import webbrowser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -72,6 +74,9 @@ POSTGRES_PASSWORD = PLATFORM_PIN.get("POSTGRES_PASSWORD", "soclab_dev_only")
 POSTGRES_HOST_PORT = PLATFORM_PIN.get("POSTGRES_HOST_PORT", "5433")
 IOC_TTL_HOURS = PLATFORM_PIN.get("IOC_TTL_HOURS", "24")
 PRIORITY_RF_WAIT_SECONDS = PLATFORM_PIN.get("PRIORITY_RF_WAIT_SECONDS", "20")
+FASTAPI_VERSION = PLATFORM_PIN.get("FASTAPI_VERSION", "0.162.0")
+UVICORN_VERSION = PLATFORM_PIN.get("UVICORN_VERSION", "0.54.0")
+ANALYST_CONSOLE_PORT = PLATFORM_PIN.get("ANALYST_CONSOLE_PORT", "8080")
 KAFKA_CONTAINER = "soclab-kafka"
 BRIDGE_CONTAINER = "soclab-ingest-bridge"
 POSTGRES_CONTAINER = "soclab-postgres"
@@ -79,6 +84,7 @@ NORMALIZER_CONTAINER = "soclab-normalizer"
 ML_SCORER_CONTAINER = "soclab-ml-scorer"
 MBK_CLUSTERER_CONTAINER = "soclab-mbk-clusterer"
 PRIORITY_ENGINE_CONTAINER = "soclab-priority-engine"
+ANALYST_CONSOLE_CONTAINER = "soclab-analyst-console"
 RAW_TOPIC = "soc.alerts.raw"
 NORMALIZED_TOPIC = "soc.ioc.normalized"
 ML_SCORED_TOPIC = "soc.ml.scored"
@@ -265,7 +271,7 @@ def doctor(_: argparse.Namespace) -> int:
             print("[FAIL] Docker daemon is not reachable. Start Docker Engine/Desktop.")
             failures += 1
 
-    required_ports = [443, 1514, 1515, 55000, 9200, 9092, int(POSTGRES_HOST_PORT)]
+    required_ports = [443, 1514, 1515, 55000, 9200, 9092, int(POSTGRES_HOST_PORT), int(ANALYST_CONSOLE_PORT)]
     busy = [p for p in required_ports if not port_free(p)]
     if busy:
         print(f"[WARN] Ports already in use: {busy}. This is expected for an already-running lab.")
@@ -509,6 +515,9 @@ def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
                 f"POSTGRES_HOST_PORT={POSTGRES_HOST_PORT}",
                 f"IOC_TTL_HOURS={IOC_TTL_HOURS}",
                 f"PRIORITY_RF_WAIT_SECONDS={PRIORITY_RF_WAIT_SECONDS}",
+                f"FASTAPI_VERSION={FASTAPI_VERSION}",
+                f"UVICORN_VERSION={UVICORN_VERSION}",
+                f"ANALYST_CONSOLE_PORT={ANALYST_CONSOLE_PORT}",
                 "",
             ]
         ),
@@ -730,7 +739,7 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
@@ -775,7 +784,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start cumulative MVP 0.6 without recreating Wazuh/agent or deleting data."""
+    """Start cumulative MVP 0.7 without recreating Wazuh/agent or deleting data."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -821,10 +830,15 @@ def platform_up(_: argparse.Namespace) -> int:
         print("[ERROR] Could not apply the priority-engine database migration.")
         return 1
 
-    # Build/start both analytical branches and the fusion layer after tables/topics exist.
+    hitl_migration = PLATFORM / "postgres" / "005_hitl_schema.sql"
+    if apply_postgres_migration(hitl_migration) != 0:
+        print("[ERROR] Could not apply the Human-in-the-Loop database migration.")
+        return 1
+
+    # Build/start analytical branches, fusion layer and localhost analyst console.
     cmd = platform_compose_base() + [
-        "--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority",
-        "up", "-d", "--build", "ml-scorer", "mbk-clusterer", "priority-engine"
+        "--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console",
+        "up", "-d", "--build", "ml-scorer", "mbk-clusterer", "priority-engine", "analyst-console"
     ]
     run(cmd, cwd=PLATFORM)
 
@@ -858,6 +872,12 @@ def platform_up(_: argparse.Namespace) -> int:
         run(["docker", "logs", "--tail", "180", PRIORITY_ENGINE_CONTAINER], check=False)
         return 1
 
+    print("Waiting for SOC Analyst Console health...")
+    if not wait_container_healthy(ANALYST_CONSOLE_CONTAINER, timeout=90):
+        print("[ERROR] SOC Analyst Console did not become healthy.")
+        run(["docker", "logs", "--tail", "160", ANALYST_CONSOLE_CONTAINER], check=False)
+        return 1
+
     print(f"[OK] Kafka: {KAFKA_IMAGE}")
     print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
     print(f"[OK] scikit-learn: {SCIKIT_LEARN_VERSION}")
@@ -866,6 +886,7 @@ def platform_up(_: argparse.Namespace) -> int:
     print("[OK] Random Forest scorer is running")
     print("[OK] Mini-Batch K-Means clusterer is running")
     print("[OK] Hybrid priority engine is running")
+    print(f"[OK] SOC Analyst Console is healthy at http://localhost:{ANALYST_CONSOLE_PORT}")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_SCORED_TOPIC}: retention 7 d")
@@ -875,7 +896,8 @@ def platform_up(_: argparse.Namespace) -> int:
     print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
     print("[INFO] RF and MBK models are engineering seeds only; their synthetic diagnostics are NOT thesis validation results.")
     print("[INFO] Priority weights/thresholds are an explainable engineering policy, NOT calibrated thesis results.")
-    print("Next: `python soclab.py priority-test` (or `cluster-test` for RF + MBK only)")
+    print("[INFO] Analyst Console is LAB_ONLY_NO_AUTH, bound to localhost; MVP 0.7 does not execute SOAR.")
+    print("Next: `python soclab.py console-test`, then open the console with `python soclab.py console-open`")
     return 0
 
 
@@ -1504,6 +1526,171 @@ def test_priority(_: argparse.Namespace) -> int:
     return cp.returncode
 
 
+
+def console_base_url() -> str:
+    return f"http://127.0.0.1:{ANALYST_CONSOLE_PORT}"
+
+
+def console_request_json(path: str, method: str = "GET", payload: dict[str, object] | None = None, timeout: int = 8) -> dict[str, object]:
+    body = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(console_base_url() + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Console API HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Console API unavailable: {exc}") from exc
+
+
+def console_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), ANALYST_CONSOLE_CONTAINER], check=False)
+    return 0
+
+
+def console_open(_: argparse.Namespace) -> int:
+    url = console_base_url()
+    print(f"SOC Analyst Console: {url}")
+    try:
+        opened = webbrowser.open(url, new=2)
+        if opened:
+            print("[OK] Browser open request sent.")
+        else:
+            print("[INFO] Open the URL manually if the browser did not launch.")
+    except Exception:
+        print("[INFO] Open the URL manually in your browser.")
+    return 0
+
+
+def analyst_actions(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    sql = f"""
+    SELECT a.action_at AT TIME ZONE 'UTC', i.normalized_value, p.priority_level,
+           a.analyst_alias, a.action_type, a.status_before || '->' || a.status_after,
+           COALESCE(a.note,'')
+      FROM analyst_actions a
+      JOIN priority_results p ON p.result_id=a.priority_result_id
+      JOIN iocs i ON i.ioc_id=p.ioc_id
+     ORDER BY a.action_at DESC
+     LIMIT {max(1, min(int(args.limit), 100))};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("action_at_utc\tioc\tpriority\tanalyst\taction\ttransition\tnote")
+    print(cp.stdout.strip() or "(no analyst actions persisted yet)")
+    return 0
+
+
+def preflight_console_pipeline() -> list[str]:
+    problems = preflight_priority_pipeline()
+    state = container_state(ANALYST_CONSOLE_CONTAINER)
+    if state != "running":
+        problems.append(f"Analyst Console state is {state!r}; expected 'running'.")
+    elif container_health(ANALYST_CONSOLE_CONTAINER) != "healthy":
+        problems.append(f"Analyst Console health is {container_health(ANALYST_CONSOLE_CONTAINER)!r}; expected 'healthy'.")
+    try:
+        h = console_request_json("/api/health", timeout=4)
+        if h.get("status") != "ok":
+            problems.append("Analyst Console /api/health did not return status=ok.")
+    except Exception as exc:
+        problems.append(str(exc))
+    return problems
+
+
+def console_test(_: argparse.Namespace) -> int:
+    problems = preflight_console_pipeline()
+    if problems:
+        print("[FAIL] Human-in-the-Loop console preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect `python soclab.py console-logs`.")
+        return 2
+
+    octet = 10 + (int(uuid.uuid4().hex[:4], 16) % 240)
+    test_ip = f"203.0.113.{octet}"
+    marker = f"soclabhitl-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker, srcip=test_ip)
+    print("Generated Human-in-the-Loop end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> RF + MBK -> Priority Engine -> Analyst Console...")
+
+    result = wait_marker_priority(marker, test_ip, timeout=130)
+    if not result:
+        print("[FAIL] Prioritized alert was not persisted within the timeout.")
+        return 2
+    priority_result_id = str(result.get("priority_result_id"))
+
+    try:
+        detail = console_request_json(f"/api/alerts/{priority_result_id}")
+    except Exception as exc:
+        print(f"[FAIL] Analyst Console could not retrieve the prioritized alert: {exc}")
+        return 2
+    alert = detail.get("alert") or {}
+    if str(alert.get("result_id")) != priority_result_id:
+        print("[FAIL] Console API returned a different priority result.")
+        return 2
+    print("\n[OK] Analyst Console API retrieved the prioritized alert.")
+    print(f"priority_result_id: {priority_result_id}")
+    print(f"trace_id: {result.get('trace_id')}")
+    print(f"ioc: {test_ip}")
+    print(f"priority: {result.get('priority_level')} / {result.get('priority_score')}")
+    print(f"workflow_status_before: {alert.get('workflow_status')}")
+
+    analyst = f"soclab-test-{uuid.uuid4().hex[:6]}"
+    payload = {
+        "action_type": "VALIDATE",
+        "analyst_alias": analyst,
+        "note": "Automated MVP 0.7 smoke test; validates persistence/audit only, not a human operational judgment.",
+    }
+    try:
+        action = console_request_json(f"/api/alerts/{priority_result_id}/actions", method="POST", payload=payload)
+        after = console_request_json(f"/api/alerts/{priority_result_id}")
+    except Exception as exc:
+        print(f"[FAIL] Could not persist/retrieve analyst action: {exc}")
+        return 2
+
+    actions = after.get("actions") or []
+    if action.get("status_after") != "VALIDATED" or not any(str(x.get("action_id")) == str(action.get("action_id")) for x in actions if isinstance(x, dict)):
+        print("[FAIL] Analyst action did not round-trip through PostgreSQL/API audit history.")
+        return 2
+
+    print("\n[OK] Human-in-the-Loop decision persisted with audit trail.")
+    print(f"action_id: {action.get('action_id')}")
+    print(f"analyst_alias: {analyst}")
+    print(f"action_type: {action.get('action_type')}")
+    print(f"workflow_status: {action.get('status_before')} -> {action.get('status_after')}")
+    print(f"workflow_version: {action.get('workflow_version')}")
+    print(f"soar_executed: {str(action.get('soar_executed')).lower()}")
+    print("[OK] Same priority_result_id links the analytical decision to the analyst audit event.")
+    print("[INFO] This automated smoke action proves software behavior only; it is not a real analyst validation outcome.")
+    print(f"Open the manual console: {console_base_url()}")
+    return 0
+
+
+def test_console(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "analyst_console"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/analyst_console/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT), env=env, text=True,
+    )
+    return cp.returncode
+
+
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
     return 0
@@ -1687,6 +1874,8 @@ def status(_: argparse.Namespace) -> int:
         print("[WARN] MBK clusterer is not stable. Run `python soclab.py cluster-logs`.")
     if container_state(PRIORITY_ENGINE_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Priority engine is not stable. Run `python soclab.py priority-logs`.")
+    if container_state(ANALYST_CONSOLE_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] Analyst Console is not stable. Run `python soclab.py console-logs`.")
     return 0
 
 
@@ -1717,7 +1906,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -1727,7 +1916,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.6 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.7 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1747,7 +1936,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.6.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.7.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1764,7 +1953,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.6: RF + MBK + explainable hybrid priority engine").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.7: analytics + priority + Human-in-the-Loop console").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -1810,6 +1999,14 @@ def build_parser() -> argparse.ArgumentParser:
     plog.add_argument("--tail", type=int, default=180)
     plog.set_defaults(func=priority_logs)
     sub.add_parser("priority-policy-info", help="Show the active explainable priority policy").set_defaults(func=priority_policy_info)
+    sub.add_parser("console-test", help="Prove prioritized alert retrieval plus audited Human-in-the-Loop decision persistence").set_defaults(func=console_test)
+    sub.add_parser("console-open", help="Open the localhost SOC Analyst Console in the default browser").set_defaults(func=console_open)
+    clog = sub.add_parser("console-logs", help="Show SOC Analyst Console logs")
+    clog.add_argument("--tail", type=int, default=160)
+    clog.set_defaults(func=console_logs)
+    aa = sub.add_parser("analyst-actions", help="Show recent persisted Human-in-the-Loop audit actions")
+    aa.add_argument("--limit", type=int, default=20)
+    aa.set_defaults(func=analyst_actions)
 
     dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
     dp.add_argument("--limit", type=int, default=10)
@@ -1829,6 +2026,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-ml", help="Run local ML feature extraction unit tests").set_defaults(func=test_ml)
     sub.add_parser("test-cluster", help="Run local MBK math/schema regression tests").set_defaults(func=test_cluster)
     sub.add_parser("test-priority", help="Run local explainable priority-policy regression tests").set_defaults(func=test_priority)
+    sub.add_parser("test-console", help="Run local Human-in-the-Loop workflow regression tests").set_defaults(func=test_console)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 

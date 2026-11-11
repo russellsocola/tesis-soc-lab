@@ -1,6 +1,6 @@
-# Platform stack — MVP 0.6
+# Platform stack — MVP 0.7
 
-Compose acumulativo para transporte, persistencia, análisis RF/MBK y priorización híbrida.
+Compose acumulativo para transporte, persistencia, RF/MBK, priorización híbrida y consola HITL.
 
 ## Servicios
 
@@ -11,21 +11,14 @@ Compose acumulativo para transporte, persistencia, análisis RF/MBK y priorizaci
 - `soclab-ml-scorer`
 - `soclab-mbk-clusterer`
 - `soclab-priority-engine`
+- `soclab-analyst-console`
 
-## Topics
-
-- `soc.alerts.raw` — 72 h.
-- `soc.ioc.normalized` — 7 días.
-- `soc.ml.scored` — 7 días.
-- `soc.ml.clustered` — 7 días.
-- `soc.alerts.prioritized` — 7 días.
-- `soc.dlq` — 7 días.
-
-## Perfiles Compose
+## Perfiles
 
 - `data`: PostgreSQL + normalizer.
-- `ml`: Random Forest scorer.
+- `ml`: Random Forest.
 - `cluster`: Mini-Batch K-Means.
-- `priority`: motor de priorización híbrida.
+- `priority`: motor híbrido.
+- `console`: FastAPI + frontend HITL.
 
-Usar preferentemente `python soclab.py platform-up`; el CLI descubre el volumen Wazuh, crea topics, aplica migraciones SQL y comprueba estabilidad.
+La consola se publica en `127.0.0.1:8080`. Usar preferentemente `python soclab.py platform-up`, que aplica migraciones y comprueba salud.

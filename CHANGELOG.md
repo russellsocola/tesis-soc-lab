@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 — SOC Analyst Console + auditable Human-in-the-Loop
+
+- Agrega `soclab-analyst-console` con FastAPI y UI local en `127.0.0.1:8080`.
+- Agrega migración `005_hitl_schema.sql` con `alert_cases`, `analyst_actions` y `v_analyst_queue`.
+- Agrega workflow versionado `hitl-0.1.0-lab`.
+- Acciones: validar, marcar falso positivo, escalar, solicitar respuesta y reabrir.
+- `REQUEST_RESPONSE` no ejecuta SOAR; queda como intención humana auditable.
+- Agrega `console-test`, `console-open`, `console-logs`, `analyst-actions` y `test-console`.
+- Agrega ADR-0010 y contrato `analyst-action-v0.7`.
+- Marca la consola `LAB_ONLY_NO_AUTH` y la limita a localhost.
+- Registra la validación local de MVP 0.6 del 2026-11-07.
+
+
 ## 0.6.0 — Explainable hybrid priority engine
 
 - Agrega `soclab-priority-engine`.

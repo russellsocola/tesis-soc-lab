@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SOC Lab · Analyst Console</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">CECOCI · LABORATORIO CONTROLADO</div>
+      <h1>SOC Analyst Console <span>0.7</span></h1>
+    </div>
+    <div class="analyst-box">
+      <label>Analista</label>
+      <input id="analyst" maxlength="80" value="analyst-lab" aria-label="Alias del analista">
+      <button id="refreshBtn" class="secondary">Actualizar</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="notice">
+      <strong>LAB_ONLY_NO_AUTH</strong> · Esta consola se enlaza a localhost y registra decisiones Human-in-the-Loop. MVP 0.7 no ejecuta acciones SOAR.
+    </section>
+
+    <section class="stats" id="stats">
+      <article><span>CRITICAL</span><b id="criticalCount">–</b></article>
+      <article><span>HIGH</span><b id="highCount">–</b></article>
+      <article><span>MEDIUM</span><b id="mediumCount">–</b></article>
+      <article><span>LOW</span><b id="lowCount">–</b></article>
+      <article><span>NUEVAS</span><b id="newCount">–</b></article>
+    </section>
+
+    <section class="workspace">
+      <div class="queue-panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">COLA PRIORIZADA</div>
+            <h2>Alertas</h2>
+          </div>
+          <div class="filters">
+            <select id="priorityFilter" aria-label="Filtrar prioridad">
+              <option value="">Todas las prioridades</option>
+              <option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option>
+            </select>
+            <select id="statusFilter" aria-label="Filtrar estado">
+              <option value="">Todos los estados</option>
+              <option>NEW</option><option>VALIDATED</option><option>ESCALATED</option>
+              <option>RESPONSE_REQUESTED</option><option>FALSE_POSITIVE</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Prioridad</th><th>Score</th><th>IoC</th><th>Regla</th><th>RF</th><th>MBK</th><th>Estado</th><th>Hora</th></tr></thead>
+            <tbody id="queueBody"><tr><td colspan="8" class="empty">Cargando…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <aside class="detail-panel" id="detailPanel">
+        <div class="empty-state">
+          <div class="shield">◇</div>
+          <h3>Selecciona una alerta</h3>
+          <p>Revisa la explicación híbrida y registra una decisión analítica.</p>
+        </div>
+      </aside>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
