@@ -1,0 +1,10 @@
+{
+  "request_id": "41b46013-a8b2-4fc5-8b44-f574d0051878",
+  "status": "SUCCEEDED",
+  "external_execution_id": "shuffle-execution-id",
+  "result": {
+    "lab_only": true,
+    "message": "Workflow completed without a permanent control"
+  },
+  "expires_at": "2026-11-07T17:35:00Z"
+}

@@ -1,10 +1,10 @@
-# tesis-soc-lab — MVP 0.7.0
+# tesis-soc-lab — MVP 0.8.0
 
-**SOC Analyst Console + Human-in-the-Loop auditable sobre la cola priorizada del MVP 0.6.**
+**Human-approved SOAR + ejecución temporal segura + adaptador opcional a Shuffle.**
 
-MVP 0.7 es acumulativo. No elimina Wazuh, Kafka, PostgreSQL, RF, MBK ni el Priority Engine.
+MVP 0.8 es acumulativo sobre la baseline 0.7 validada. Conserva Wazuh, Kafka, PostgreSQL, Random Forest, Mini-Batch K-Means, Priority Engine y SOC Analyst Console.
 
-> Seguridad de laboratorio: la consola usa `LAB_ONLY_NO_AUTH`, se publica solo en `127.0.0.1` y **no ejecuta acciones SOAR**. La autenticación/RBAC y la orquestación con Shuffle quedan fuera de este incremento.
+> Seguridad de laboratorio: el modo por defecto es `LAB_SIMULATOR`. Una solicitud `REQUEST_RESPONSE` crea y ejecuta un control temporal **solo dentro del estado del prototipo**. No modifica firewall, endpoint, Wazuh Active Response ni red real. Shuffle se habilita explícitamente mediante `SHUFFLE_WEBHOOK`.
 
 ## Arquitectura
 
@@ -17,61 +17,57 @@ Wazuh -> Kafka -> Normalizer -> IoC
                                    |
                          soc.alerts.prioritized
                                    |
-                              PostgreSQL
+                         SOC Analyst Console
                                    |
-                        SOC Analyst Console
-                        http://localhost:8080
+                          REQUEST_RESPONSE
                                    |
-                     Human-in-the-Loop actions
-                  VALIDATE / FALSE POSITIVE
-                  ESCALATE / REQUEST RESPONSE
+                          response_requests
                                    |
-                          analyst_actions
+                             SOAR Gateway
+                         /                  \
+                LAB_SIMULATOR          SHUFFLE_WEBHOOK
+                     |                      |
+              temporary_control       Shuffle workflow
+                     |                      |
+              soc.actions.results <---- callback
 ```
 
-## Workflow HITL
+## Regla de seguridad central
 
-Política de flujo: `hitl-0.1.0-lab`.
-
-Estados:
-
-- `NEW`
-- `VALIDATED`
-- `FALSE_POSITIVE`
-- `ESCALATED`
-- `RESPONSE_REQUESTED`
-
-Acciones:
-
-- `VALIDATE`
-- `MARK_FALSE_POSITIVE`
-- `ESCALATE`
-- `REQUEST_RESPONSE`
-- `REOPEN` (solo desde `FALSE_POSITIVE`)
-
-`REQUEST_RESPONSE` significa **intención humana registrada**. En 0.7 no se ejecuta bloqueo, aislamiento, firewall ni playbook.
-
-## API
-
-El servicio `soclab-analyst-console` expone únicamente en localhost:
+**El score de prioridad no ejecuta una respuesta.** La única vía de respuesta del MVP 0.8 es:
 
 ```text
-GET  /api/health
-GET  /api/stats
-GET  /api/alerts
-GET  /api/alerts/{priority_result_id}
-POST /api/alerts/{priority_result_id}/actions
+priority_result
+ -> decisión humana REQUEST_RESPONSE
+ -> analyst_action auditada
+ -> response_request aprobada
+ -> SOAR Gateway
 ```
 
-La interfaz web consume la misma API, por lo que UI y persistencia usan un único contrato operacional.
+## Política SOAR inicial
+
+- versión: `soar-0.1.0-lab`;
+- acción: `TEMP_BLOCK_IP`;
+- objetivo soportado: IPv4;
+- TTL: 30–3600 segundos;
+- TTL UI: 300 segundos;
+- modo default: `LAB_SIMULATOR`.
+
+## Nuevos topics Kafka
+
+- `soc.actions.requested` — solicitud aprobada enviada al ejecutor;
+- `soc.actions.results` — resultado, fallo o expiración.
+
+Ambos usan 7 días de retención en el laboratorio.
 
 ## Persistencia
 
-MVP 0.7 agrega la migración `005_hitl_schema.sql`:
+La migración `006_soar_schema.sql` agrega:
 
-- `alert_cases`: estado actual del caso por `priority_result_id`;
-- `analyst_actions`: historial de decisiones; la API 0.7 solo inserta nuevos eventos;
-- `v_analyst_queue`: cola priorizada enriquecida con estado HITL.
+- `response_requests`;
+- `response_executions`;
+- `temporary_controls`;
+- `v_soar_response_status`.
 
 Trazabilidad:
 
@@ -79,102 +75,106 @@ Trazabilidad:
 wazuh_event_id
  -> trace_id
  -> ioc_id
- -> rf_result_id
- -> cluster_result_id
  -> priority_result_id
  -> case_id
- -> analyst action_id
- -> workflow_version
+ -> analyst_action_id
+ -> response_request_id
+ -> response_execution_id
+ -> control_id / external_execution_id
+ -> soar_policy_version
 ```
 
-## Uso sobre MVP 0.6
+## Prueba recomendada
 
-No borres contenedores ni volúmenes.
+No borres los volúmenes de 0.7.
 
 ```powershell
-python soclab.py test-console
+python soclab.py test-soar
 python soclab.py platform-up
 python soclab.py status
-python soclab.py console-test
+python soclab.py soar-health
+python soclab.py soar-test
+python soclab.py soar-peek
+python soclab.py kafka-peek --topic soc.actions.requested --tail 3
+python soclab.py kafka-peek --topic soc.actions.results --tail 3
 python soclab.py console-open
-python soclab.py analyst-actions
 ```
 
-También puedes abrir manualmente:
+### Criterio E2E en modo default
+
+`soar-test` debe demostrar:
 
 ```text
-http://localhost:8080
+[OK] Human-in-the-Loop approval created a versioned SOAR response request.
+[OK] SOAR LAB_SIMULATOR executed the approved temporary response.
+[OK] Same trace links priority_result -> analyst approval -> response_request -> simulated execution.
+real_firewall_or_endpoint_modified: false
 ```
 
-## Criterios de aceptación
+## Consola 0.8
 
-### 1. Workflow local
+La UI sigue en:
+
+```text
+http://127.0.0.1:8080
+```
+
+`Solicitar respuesta` crea por defecto:
+
+```text
+TEMP_BLOCK_IP
+TTL = 300 s
+```
+
+Tras el despacho, el detalle muestra estado de la solicitud, executor, TTL, `control_id` y expiración cuando aplica.
+
+## Shuffle opcional
+
+MVP 0.8 incluye `infra/shuffle/` con un stack separado y versionado para laboratorio. **No se arranca desde `platform-up`** porque Shuffle on-prem consume recursos adicionales y tiene su propio OpenSearch.
 
 ```powershell
-python soclab.py test-console
+python soclab.py shuffle-init
+python soclab.py shuffle-up
+python soclab.py shuffle-status
+python soclab.py shuffle-open
 ```
 
-Debe finalizar con **7 tests OK**.
+La UI usa `http://127.0.0.1:3001`; OpenSearch de Shuffle se publica en `127.0.0.1:9201` para no colisionar con Wazuh Indexer.
 
-### 2. Plataforma
+Luego crea un workflow con trigger Webhook, configura en `infra/platform/pin.env`:
+
+```text
+SOAR_EXECUTION_MODE=SHUFFLE_WEBHOOK
+SHUFFLE_WEBHOOK_URL=http://host.docker.internal:5001/api/v1/webhooks/webhook_<uuid>
+```
+
+y ejecuta otra vez:
 
 ```powershell
 python soclab.py platform-up
+python soclab.py soar-health
+python soclab.py soar-test
 ```
 
-Debe incluir:
+El payload de Shuffle incluye `callback.url` y `callback.token` para que el workflow reporte finalización al gateway.
 
-```text
-[OK] Hybrid priority engine is running
-[OK] SOC Analyst Console is healthy at http://localhost:8080
-```
+## Alcance académico
 
-### 3. Smoke E2E API + auditoría
+- `LAB_SIMULATOR` valida orquestación, reversibilidad, trazabilidad y gate humano; **no es contención real**.
+- `SHUFFLE_WEBHOOK` valida integración con el SOAR, pero la eficacia de un playbook real debe evaluarse por separado.
+- RF/MBK siguen siendo engineering seeds (`NOT_FOR_RESEARCH_CLAIMS`).
+- pesos/umbrales de prioridad siguen siendo política de ingeniería no calibrada.
+- autenticación/RBAC institucional, TLS, vault/secrets, segregación de red y hardening siguen fuera del sandbox.
 
-```powershell
-python soclab.py console-test
-```
+## Evidencia
 
-Debe finalizar con:
-
-```text
-[OK] Analyst Console API retrieved the prioritized alert.
-[OK] Human-in-the-Loop decision persisted with audit trail.
-[OK] Same priority_result_id links the analytical decision to the analyst audit event.
-```
-
-El `VALIDATE` generado por `console-test` es una prueba automatizada del software, **no una decisión humana real**.
-
-### 4. Validación manual
-
-```powershell
-python soclab.py console-open
-```
-
-En la UI:
-
-1. revisar la cola `LOW/MEDIUM/HIGH/CRITICAL`;
-2. abrir una alerta;
-3. observar Wazuh, RF, MBK y descomposición del score;
-4. escribir una nota;
-5. ejecutar una acción HITL;
-6. confirmar que aparece en el historial;
-7. ejecutar `python soclab.py analyst-actions` para verificar la auditoría en PostgreSQL.
-
-## Alcance de seguridad
-
-MVP 0.7 **no debe desplegarse fuera del sandbox local** sin añadir como mínimo autenticación, autorización/RBAC, TLS adecuado, gestión de secretos, protección CSRF/sesiones, auditoría de identidad fuerte y hardening de red.
-
-El alias del analista en esta versión es una etiqueta de laboratorio, no una identidad autenticada.
-
-## Evidencia académica
-
-- Baseline validada: `docs/evidence/MVP-0.6-validated-2026-11-07.md`.
-- Plantilla 0.7: `docs/evidence/MVP-0.7-evidence-template.md`.
-- Arquitectura: `docs/architecture/MVP-0.7.md`.
-- ADR: `docs/adr/ADR-0010-human-in-the-loop-console.md`.
-- Contrato: `docs/contracts/analyst-action-v0.7.schema.json`.
+- `docs/evidence/MVP-0.7-validated-2026-11-07.md`
+- `docs/evidence/MVP-0.8-evidence-template.md`
+- `docs/architecture/MVP-0.8.md`
+- `docs/adr/ADR-0011-human-approved-soar-shuffle-adapter.md`
+- `docs/contracts/soar-action-request-v0.8.schema.json`
+- `docs/contracts/soar-action-result-v0.8.schema.json`
 
 ## Siguiente incremento
 
-MVP 0.8 conectará Shuffle SOAR a **solicitudes de respuesta controladas**, manteniendo Human-in-the-Loop antes de cualquier acción disruptiva y usando acciones simuladas/temporales en el laboratorio.
+MVP 0.9 instrumentará la evaluación experimental: timestamps por etapa, p50/p95/p99, MTTD y MTTR, además de exportación reproducible de resultados para la tesis.

@@ -1,0 +1,120 @@
+services:
+  opensearch:
+    image: opensearchproject/opensearch:3.2.0
+    container_name: soclab-shuffle-opensearch
+    hostname: shuffle-opensearch
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      bootstrap.memory_lock: "true"
+      node.store.allow_mmap: "false"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      OPENSEARCH_JAVA_OPTS: "-Xms1024m -Xmx1024m"
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${SHUFFLE_OPENSEARCH_PASSWORD}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - shuffle_database:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:${SHUFFLE_OPENSEARCH_HOST_PORT:-9201}:9200"
+    networks: [shuffle]
+
+  backend:
+    image: ghcr.io/shuffle/shuffle-backend:${SHUFFLE_VERSION:-2.2.1}
+    container_name: soclab-shuffle-backend
+    hostname: shuffle-backend
+    restart: unless-stopped
+    env_file: .env.runtime
+    environment:
+      SHUFFLE_APP_HOTLOAD_FOLDER: /shuffle-apps
+      SHUFFLE_FILE_LOCATION: /shuffle-files
+      SHUFFLE_OPENSEARCH_URL: https://shuffle-opensearch:9200
+      SHUFFLE_OPENSEARCH_USERNAME: admin
+      SHUFFLE_OPENSEARCH_PASSWORD: ${SHUFFLE_OPENSEARCH_PASSWORD}
+      SHUFFLE_OPENSEARCH_SKIPSSL_VERIFY: "true"
+      SHUFFLE_ENCRYPTION_MODIFIER: ${SHUFFLE_ENCRYPTION_MODIFIER}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data/apps:/shuffle-apps
+      - ./data/files:/shuffle-files
+    ports:
+      - "127.0.0.1:${SHUFFLE_BACKEND_PORT:-5001}:5001"
+    depends_on: [opensearch]
+    networks: [shuffle]
+
+  frontend:
+    image: ghcr.io/shuffle/shuffle-frontend:${SHUFFLE_VERSION:-2.2.1}
+    container_name: soclab-shuffle-frontend
+    hostname: shuffle-frontend
+    restart: unless-stopped
+    environment:
+      BACKEND_HOSTNAME: shuffle-backend
+    ports:
+      - "127.0.0.1:${SHUFFLE_FRONTEND_PORT:-3001}:80"
+    depends_on: [backend]
+    networks: [shuffle]
+
+  orborus:
+    image: ghcr.io/shuffle/shuffle-orborus:${SHUFFLE_VERSION:-2.2.1}
+    container_name: soclab-shuffle-orborus
+    hostname: shuffle-orborus
+    restart: unless-stopped
+    env_file: .env.runtime
+
+    environment:
+      ENVIRONMENT_NAME: Shuffle
+      ORG_ID: Shuffle
+
+      # Backend accesible también por workers creados dinámicamente
+      BASE_URL: http://host.docker.internal:5001
+      OUTER_HOSTNAME: host.docker.internal
+      
+      DOCKER_API_VERSION: "1.44"
+
+      SHUFFLE_APP_SDK_TIMEOUT: "300"
+      SHUFFLE_STATS_DISABLED: "true"
+      SHUFFLE_LOGS_DISABLED: "true"
+
+      # IMPORTANTE:
+      # NO definir SHUFFLE_SWARM_CONFIG en este laboratorio.
+      # Queremos Docker normal, no Docker Swarm.
+
+      # Nombre real del contenedor en nuestro proyecto
+      ORBORUS_CONTAINER_NAME: soclab-shuffle-orborus
+
+      # Mantener baja la concurrencia para el laboratorio
+      SHUFFLE_ORBORUS_EXECUTION_CONCURRENCY: "1"
+
+      # Una vez estabilizado, limpia workers/apps temporales
+      CLEANUP: "true"
+
+      # No enviar tráfico interno por proxies
+      SHUFFLE_INTERNAL_HTTP_PROXY: noproxy
+      SHUFFLE_INTERNAL_HTTPS_PROXY: noproxy
+      SHUFFLE_INTERNAL_NO_PROXY: host.docker.internal,shuffle-backend,shuffle-opensearch
+
+      SHUFFLE_WORKER_IMAGE: ghcr.io/shuffle/shuffle-worker:${SHUFFLE_VERSION:-2.2.1}
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+    depends_on:
+      - backend
+
+    security_opt:
+      - seccomp:unconfined
+
+    networks:
+      - shuffle
+
+volumes:
+  shuffle_database:
+
+networks:
+  shuffle:
+    driver: bridge

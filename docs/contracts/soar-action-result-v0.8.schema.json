@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soclab:soar-action-result:v0.8",
+  "title": "SOC Lab SOAR Action Result v0.8",
+  "type": "object",
+  "required": ["schema_version", "request_id", "status", "executor_mode"],
+  "properties": {
+    "schema_version": {"const": "0.8.0"},
+    "request_id": {"type": "string", "format": "uuid"},
+    "execution_id": {"type": "string", "format": "uuid"},
+    "status": {"enum": ["DISPATCHED", "SUCCEEDED", "FAILED", "EXPIRED"]},
+    "executor_mode": {"enum": ["LAB_SIMULATOR", "SHUFFLE_WEBHOOK"]},
+    "external_execution_id": {"type": ["string", "null"]},
+    "control": {
+      "type": "object",
+      "properties": {
+        "control_id": {"type": "string", "format": "uuid"},
+        "type": {"const": "TEMP_BLOCK_IP"},
+        "target_type": {"const": "ipv4"},
+        "target_value": {"type": "string"},
+        "temporary": {"const": true},
+        "activated_at": {"type": "string"},
+        "expires_at": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "warning": {"type": "string"},
+    "error": {"type": "string"}
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": "0.8.0",
+  "soar_policy_version": "soar-0.1.0-lab",
+  "request_id": "41b46013-a8b2-4fc5-8b44-f574d0051878",
+  "priority_result_id": "276d453a-f604-5080-90d5-4083ff13463d",
+  "trace_id": "349349bd-fc1a-520a-ae8b-999dc01941a2",
+  "ioc_id": "62a8d10b-710b-5513-86c0-dcf8184514c2",
+  "approval": {
+    "source": "HUMAN_IN_THE_LOOP",
+    "analyst_alias": "analyst-lab",
+    "action_id": "f0ff2163-c330-40c0-a3f5-d961b3532828",
+    "workflow_version": "hitl-0.1.0-lab"
+  },
+  "response": {
+    "action": "TEMP_BLOCK_IP",
+    "target_type": "ipv4",
+    "target_value": "203.0.113.231",
+    "ttl_seconds": 300,
+    "temporary": true,
+    "lab_scope": true
+  },
+  "executor_mode": "LAB_SIMULATOR"
+}

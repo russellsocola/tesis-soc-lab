@@ -1,0 +1,18 @@
+{
+  "schema_version": "0.8.0",
+  "soar_policy_version": "soar-0.1.0-lab",
+  "request_id": "41b46013-a8b2-4fc5-8b44-f574d0051878",
+  "execution_id": "68d45d63-bd91-4d6b-8c79-91bb7a489c5e",
+  "status": "SUCCEEDED",
+  "executor_mode": "LAB_SIMULATOR",
+  "control": {
+    "control_id": "7589ec7b-6e1b-4e32-843b-2970387fb13d",
+    "type": "TEMP_BLOCK_IP",
+    "target_type": "ipv4",
+    "target_value": "203.0.113.231",
+    "temporary": true,
+    "activated_at": "2026-11-07T17:30:00+00:00",
+    "expires_at": "2026-11-07T17:35:00+00:00"
+  },
+  "warning": "LAB_SIMULATOR changes project state only; it does not modify host firewall, endpoint or network controls."
+}

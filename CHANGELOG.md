@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.0 — Human-approved SOAR + Shuffle adapter
+
+- Agrega `soclab-soar-gateway` con modo default `LAB_SIMULATOR`.
+- `REQUEST_RESPONSE` crea una `response_request` auditable; prioridad/ML no ejecutan acciones directamente.
+- Agrega acción inicial `TEMP_BLOCK_IP` con TTL 30–3600 s y política `soar-0.1.0-lab`.
+- Agrega migración `006_soar_schema.sql` con `response_requests`, `response_executions`, `temporary_controls` y `v_soar_response_status`.
+- Agrega topics `soc.actions.requested` y `soc.actions.results`.
+- Agrega `soar-test`, `soar-peek`, `soar-health`, `soar-logs`, `soar-expire` y `test-soar`.
+- La consola 0.8 muestra estado de respuesta SOAR y crea `TEMP_BLOCK_IP` de 300 s desde `REQUEST_RESPONSE`.
+- Agrega modo opcional `SHUFFLE_WEBHOOK` con callback autenticado por header.
+- Agrega stack Shuffle 2.2.1 opcional y separado (`shuffle-init/up/status/open/down`), sin arrancarlo desde `platform-up`.
+- `LAB_SIMULATOR` no modifica firewall, endpoint ni red real.
+- Corrige salida UTF-8 del CLI en Windows cuando el terminal lo permite.
+- Agrega ADR-0011 y contratos SOAR v0.8.
+- Registra la validación local de MVP 0.7 del 2026-11-07.
+
 ## 0.7.0 — SOC Analyst Console + auditable Human-in-the-Loop
 
 - Agrega `soclab-analyst-console` con FastAPI y UI local en `127.0.0.1:8080`.

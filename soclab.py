@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.7.0.
+"""SOC Lab incremental bootstrap CLI — MVP 0.8.0.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
@@ -8,6 +8,7 @@ MVP 0.4.1: feature-semantics hardening + Random Forest engineering scoring.
 MVP 0.5.0: Mini-Batch K-Means engineering clustering signal.
 MVP 0.6.0: explainable hybrid priority engine (Wazuh + RF + MBK + context).
 MVP 0.7.0: localhost SOC Analyst Console + auditable Human-in-the-Loop workflow.
+MVP 0.8.0: human-approved SOAR requests + safe lab execution + optional Shuffle webhook.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -19,6 +20,7 @@ import datetime as dt
 import json
 import os
 import platform
+import secrets
 import shutil
 import socket
 import ssl
@@ -31,6 +33,13 @@ import uuid
 import webbrowser
 from pathlib import Path
 
+if os.name == "nt":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 ROOT = Path(__file__).resolve().parent
 PIN_FILE = ROOT / "infra" / "wazuh" / "pin.env"
 PLATFORM_PIN_FILE = ROOT / "infra" / "platform" / "pin.env"
@@ -39,6 +48,8 @@ SINGLE = VENDOR / "single-node"
 AGENT = VENDOR / "wazuh-agent"
 PLATFORM = ROOT / "infra" / "platform"
 PLATFORM_RUNTIME_ENV = PLATFORM / ".env.runtime"
+SHUFFLE = ROOT / "infra" / "shuffle"
+SHUFFLE_RUNTIME_ENV = SHUFFLE / ".env.runtime"
 LAB_LOG_DIR = ROOT / "lab" / "logs"
 SYNTHETIC_LOG = LAB_LOG_DIR / "synthetic.log"
 
@@ -77,6 +88,16 @@ PRIORITY_RF_WAIT_SECONDS = PLATFORM_PIN.get("PRIORITY_RF_WAIT_SECONDS", "20")
 FASTAPI_VERSION = PLATFORM_PIN.get("FASTAPI_VERSION", "0.162.0")
 UVICORN_VERSION = PLATFORM_PIN.get("UVICORN_VERSION", "0.54.0")
 ANALYST_CONSOLE_PORT = PLATFORM_PIN.get("ANALYST_CONSOLE_PORT", "8080")
+SOAR_GATEWAY_PORT = PLATFORM_PIN.get("SOAR_GATEWAY_PORT", "8091")
+SOAR_GATEWAY_BIND = PLATFORM_PIN.get("SOAR_GATEWAY_BIND", "127.0.0.1")
+SOAR_EXECUTION_MODE = PLATFORM_PIN.get("SOAR_EXECUTION_MODE", "LAB_SIMULATOR")
+SOAR_POLL_INTERVAL_SECONDS = PLATFORM_PIN.get("SOAR_POLL_INTERVAL_SECONDS", "1.0")
+SHUFFLE_VERSION = PLATFORM_PIN.get("SHUFFLE_VERSION", "2.2.1")
+SHUFFLE_WEBHOOK_URL = PLATFORM_PIN.get("SHUFFLE_WEBHOOK_URL", "")
+SHUFFLE_WEBHOOK_AUTH_HEADER = PLATFORM_PIN.get("SHUFFLE_WEBHOOK_AUTH_HEADER", "")
+SHUFFLE_WEBHOOK_AUTH_VALUE = PLATFORM_PIN.get("SHUFFLE_WEBHOOK_AUTH_VALUE", "")
+SOAR_CALLBACK_TOKEN = PLATFORM_PIN.get("SOAR_CALLBACK_TOKEN", "soclab-dev-callback-token")
+SOAR_GATEWAY_PUBLIC_URL = PLATFORM_PIN.get("SOAR_GATEWAY_PUBLIC_URL", "http://host.docker.internal:8091")
 KAFKA_CONTAINER = "soclab-kafka"
 BRIDGE_CONTAINER = "soclab-ingest-bridge"
 POSTGRES_CONTAINER = "soclab-postgres"
@@ -85,11 +106,14 @@ ML_SCORER_CONTAINER = "soclab-ml-scorer"
 MBK_CLUSTERER_CONTAINER = "soclab-mbk-clusterer"
 PRIORITY_ENGINE_CONTAINER = "soclab-priority-engine"
 ANALYST_CONSOLE_CONTAINER = "soclab-analyst-console"
+SOAR_GATEWAY_CONTAINER = "soclab-soar-gateway"
 RAW_TOPIC = "soc.alerts.raw"
 NORMALIZED_TOPIC = "soc.ioc.normalized"
 ML_SCORED_TOPIC = "soc.ml.scored"
 ML_CLUSTERED_TOPIC = "soc.ml.clustered"
 PRIORITIZED_TOPIC = "soc.alerts.prioritized"
+ACTIONS_REQUESTED_TOPIC = "soc.actions.requested"
+ACTIONS_RESULTS_TOPIC = "soc.actions.results"
 DLQ_TOPIC = "soc.dlq"
 
 
@@ -271,7 +295,7 @@ def doctor(_: argparse.Namespace) -> int:
             print("[FAIL] Docker daemon is not reachable. Start Docker Engine/Desktop.")
             failures += 1
 
-    required_ports = [443, 1514, 1515, 55000, 9200, 9092, int(POSTGRES_HOST_PORT), int(ANALYST_CONSOLE_PORT)]
+    required_ports = [443, 1514, 1515, 55000, 9200, 9092, int(POSTGRES_HOST_PORT), int(ANALYST_CONSOLE_PORT), int(SOAR_GATEWAY_PORT)]
     busy = [p for p in required_ports if not port_free(p)]
     if busy:
         print(f"[WARN] Ports already in use: {busy}. This is expected for an already-running lab.")
@@ -518,6 +542,15 @@ def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
                 f"FASTAPI_VERSION={FASTAPI_VERSION}",
                 f"UVICORN_VERSION={UVICORN_VERSION}",
                 f"ANALYST_CONSOLE_PORT={ANALYST_CONSOLE_PORT}",
+                f"SOAR_GATEWAY_PORT={SOAR_GATEWAY_PORT}",
+                f"SOAR_GATEWAY_BIND={SOAR_GATEWAY_BIND}",
+                f"SOAR_EXECUTION_MODE={SOAR_EXECUTION_MODE}",
+                f"SOAR_POLL_INTERVAL_SECONDS={SOAR_POLL_INTERVAL_SECONDS}",
+                f"SHUFFLE_WEBHOOK_URL={SHUFFLE_WEBHOOK_URL}",
+                f"SHUFFLE_WEBHOOK_AUTH_HEADER={SHUFFLE_WEBHOOK_AUTH_HEADER}",
+                f"SHUFFLE_WEBHOOK_AUTH_VALUE={SHUFFLE_WEBHOOK_AUTH_VALUE}",
+                f"SOAR_CALLBACK_TOKEN={SOAR_CALLBACK_TOKEN}",
+                f"SOAR_GATEWAY_PUBLIC_URL={SOAR_GATEWAY_PUBLIC_URL}",
                 "",
             ]
         ),
@@ -739,7 +772,7 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "--profile", "soar", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
@@ -784,7 +817,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start cumulative MVP 0.7 without recreating Wazuh/agent or deleting data."""
+    """Start cumulative MVP 0.8 without recreating Wazuh/agent or deleting data."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -806,6 +839,8 @@ def platform_up(_: argparse.Namespace) -> int:
     create_topic(ML_SCORED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(ML_CLUSTERED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(PRIORITIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(ACTIONS_REQUESTED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(ACTIONS_RESULTS_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
 
     print("Waiting for PostgreSQL health...")
@@ -813,70 +848,52 @@ def platform_up(_: argparse.Namespace) -> int:
         print("[ERROR] PostgreSQL did not become healthy. Run `python soclab.py postgres-logs`.")
         return 1
 
-    # Existing MVP 0.3 volumes do not re-run docker-entrypoint-initdb.d; migrate explicitly.
-    migration = PLATFORM / "postgres" / "002_ml_schema.sql"
-    if apply_postgres_migration(migration) != 0:
-        print("[ERROR] Could not apply the ML database migration.")
-        return 1
+    migrations = [
+        ("002_ml_schema.sql", "ML"),
+        ("003_cluster_schema.sql", "clustering"),
+        ("004_priority_schema.sql", "priority-engine"),
+        ("005_hitl_schema.sql", "Human-in-the-Loop"),
+        ("006_soar_schema.sql", "SOAR response"),
+    ]
+    for filename, label in migrations:
+        if apply_postgres_migration(PLATFORM / "postgres" / filename) != 0:
+            print(f"[ERROR] Could not apply the {label} database migration.")
+            return 1
 
-    # Existing volumes do not re-run docker-entrypoint-initdb.d; migrate explicitly.
-    cluster_migration = PLATFORM / "postgres" / "003_cluster_schema.sql"
-    if apply_postgres_migration(cluster_migration) != 0:
-        print("[ERROR] Could not apply the clustering database migration.")
-        return 1
-
-    priority_migration = PLATFORM / "postgres" / "004_priority_schema.sql"
-    if apply_postgres_migration(priority_migration) != 0:
-        print("[ERROR] Could not apply the priority-engine database migration.")
-        return 1
-
-    hitl_migration = PLATFORM / "postgres" / "005_hitl_schema.sql"
-    if apply_postgres_migration(hitl_migration) != 0:
-        print("[ERROR] Could not apply the Human-in-the-Loop database migration.")
-        return 1
-
-    # Build/start analytical branches, fusion layer and localhost analyst console.
+    # Build/start analytics, HITL console and the human-approved SOAR gateway.
     cmd = platform_compose_base() + [
-        "--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console",
-        "up", "-d", "--build", "ml-scorer", "mbk-clusterer", "priority-engine", "analyst-console"
+        "--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority",
+        "--profile", "console", "--profile", "soar",
+        "up", "-d", "--build", "ml-scorer", "mbk-clusterer", "priority-engine", "analyst-console", "soar-gateway"
     ]
     run(cmd, cwd=PLATFORM)
 
-    print("Waiting for ingest bridge stability...")
-    if not wait_service_stable(BRIDGE_CONTAINER, timeout=45, stable_seconds=8):
-        print("[ERROR] Ingest bridge is unstable.")
-        run(["docker", "logs", "--tail", "100", BRIDGE_CONTAINER], check=False)
-        return 1
-
-    print("Waiting for normalizer stability...")
-    if not wait_service_stable(NORMALIZER_CONTAINER, timeout=60, stable_seconds=8):
-        print("[ERROR] Normalizer is unstable.")
-        run(["docker", "logs", "--tail", "120", NORMALIZER_CONTAINER], check=False)
-        return 1
-
-    print("Waiting for Random Forest scorer stability...")
-    if not wait_service_stable(ML_SCORER_CONTAINER, timeout=90, stable_seconds=8):
-        print("[ERROR] Random Forest scorer is unstable.")
-        run(["docker", "logs", "--tail", "140", ML_SCORER_CONTAINER], check=False)
-        return 1
-
-    print("Waiting for Mini-Batch K-Means clusterer stability...")
-    if not wait_service_stable(MBK_CLUSTERER_CONTAINER, timeout=90, stable_seconds=8):
-        print("[ERROR] Mini-Batch K-Means clusterer is unstable.")
-        run(["docker", "logs", "--tail", "160", MBK_CLUSTERER_CONTAINER], check=False)
-        return 1
-
-    print("Waiting for hybrid priority engine stability...")
-    if not wait_service_stable(PRIORITY_ENGINE_CONTAINER, timeout=90, stable_seconds=8):
-        print("[ERROR] Hybrid priority engine is unstable.")
-        run(["docker", "logs", "--tail", "180", PRIORITY_ENGINE_CONTAINER], check=False)
-        return 1
+    checks = [
+        (BRIDGE_CONTAINER, "ingest bridge", 45, 8, 100),
+        (NORMALIZER_CONTAINER, "normalizer", 60, 8, 120),
+        (ML_SCORER_CONTAINER, "Random Forest scorer", 90, 8, 140),
+        (MBK_CLUSTERER_CONTAINER, "Mini-Batch K-Means clusterer", 90, 8, 160),
+        (PRIORITY_ENGINE_CONTAINER, "hybrid priority engine", 90, 8, 180),
+    ]
+    for container, label, timeout, stable, tail in checks:
+        print(f"Waiting for {label} stability...")
+        if not wait_service_stable(container, timeout=timeout, stable_seconds=stable):
+            print(f"[ERROR] {label} is unstable.")
+            run(["docker", "logs", "--tail", str(tail), container], check=False)
+            return 1
 
     print("Waiting for SOC Analyst Console health...")
     if not wait_container_healthy(ANALYST_CONSOLE_CONTAINER, timeout=90):
         print("[ERROR] SOC Analyst Console did not become healthy.")
         run(["docker", "logs", "--tail", "160", ANALYST_CONSOLE_CONTAINER], check=False)
         return 1
+
+    print("Waiting for SOAR Gateway health...")
+    if not wait_container_healthy(SOAR_GATEWAY_CONTAINER, timeout=90):
+        print("[ERROR] SOAR Gateway did not become healthy.")
+        run(["docker", "logs", "--tail", "180", SOAR_GATEWAY_CONTAINER], check=False)
+        return 1
+
 
     print(f"[OK] Kafka: {KAFKA_IMAGE}")
     print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
@@ -887,17 +904,24 @@ def platform_up(_: argparse.Namespace) -> int:
     print("[OK] Mini-Batch K-Means clusterer is running")
     print("[OK] Hybrid priority engine is running")
     print(f"[OK] SOC Analyst Console is healthy at http://localhost:{ANALYST_CONSOLE_PORT}")
+    print(f"[OK] SOAR Gateway is healthy at http://localhost:{SOAR_GATEWAY_PORT} (mode={SOAR_EXECUTION_MODE})")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_SCORED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_CLUSTERED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {PRIORITIZED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {ACTIONS_REQUESTED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {ACTIONS_RESULTS_TOPIC}: retention 7 d")
     print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
     print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
     print("[INFO] RF and MBK models are engineering seeds only; their synthetic diagnostics are NOT thesis validation results.")
     print("[INFO] Priority weights/thresholds are an explainable engineering policy, NOT calibrated thesis results.")
-    print("[INFO] Analyst Console is LAB_ONLY_NO_AUTH, bound to localhost; MVP 0.7 does not execute SOAR.")
-    print("Next: `python soclab.py console-test`, then open the console with `python soclab.py console-open`")
+    print("[INFO] SOAR response is human-approved. LAB_SIMULATOR never modifies host firewall/endpoint/network state.")
+    if SOAR_EXECUTION_MODE == "SHUFFLE_WEBHOOK":
+        print(f"[INFO] Shuffle webhook mode enabled: {'configured' if SHUFFLE_WEBHOOK_URL else 'MISSING URL'}")
+    else:
+        print("[INFO] Shuffle is optional in this mode; use `python soclab.py shuffle-init` + `shuffle-up` when ready.")
+    print("Next: `python soclab.py soar-test`, then inspect the console with `python soclab.py console-open`")
     return 0
 
 
@@ -1691,6 +1715,300 @@ def test_console(_: argparse.Namespace) -> int:
     return cp.returncode
 
 
+
+def soar_base_url() -> str:
+    return f"http://127.0.0.1:{SOAR_GATEWAY_PORT}"
+
+
+def soar_request_json(path: str, method: str = "GET", payload: dict[str, object] | None = None, timeout: int = 8) -> dict[str, object]:
+    body = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(soar_base_url() + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"SOAR Gateway HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"SOAR Gateway unavailable: {exc}") from exc
+
+
+def soar_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), SOAR_GATEWAY_CONTAINER], check=False)
+    return 0
+
+
+def soar_health(_: argparse.Namespace) -> int:
+    try:
+        info = soar_request_json("/api/health", timeout=5)
+    except Exception as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0
+
+
+def soar_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    limit = max(1, min(int(args.limit), 100))
+    sql = f"""
+    SELECT created_at AT TIME ZONE 'UTC', normalized_value, priority_level, requested_action,
+           requested_ttl_seconds, request_status, COALESCE(executor_mode,''),
+           COALESCE(control_active::text,''), COALESCE(to_char(control_expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'),'')
+      FROM v_soar_response_status
+     ORDER BY created_at DESC
+     LIMIT {limit};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("created_at_utc\tioc\tpriority\taction\tttl_s\trequest_status\texecutor\tcontrol_active\texpires_at_utc")
+    print(cp.stdout.strip() or "(no SOAR response requests persisted yet)")
+    return 0
+
+
+def preflight_soar_pipeline() -> list[str]:
+    problems = preflight_console_pipeline()
+    state = container_state(SOAR_GATEWAY_CONTAINER)
+    if state != "running":
+        problems.append(f"SOAR Gateway state is {state!r}; expected 'running'.")
+    elif container_health(SOAR_GATEWAY_CONTAINER) != "healthy":
+        problems.append(f"SOAR Gateway health is {container_health(SOAR_GATEWAY_CONTAINER)!r}; expected 'healthy'.")
+    try:
+        health = soar_request_json("/api/health", timeout=4)
+        if health.get("status") != "ok":
+            problems.append("SOAR Gateway /api/health did not return status=ok.")
+    except Exception as exc:
+        problems.append(str(exc))
+    return problems
+
+
+def soar_test(_: argparse.Namespace) -> int:
+    problems = preflight_soar_pipeline()
+    if problems:
+        print("[FAIL] SOAR preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect `python soclab.py soar-logs`.")
+        return 2
+
+    health = soar_request_json("/api/health", timeout=5)
+    mode = str(health.get("execution_mode") or "UNKNOWN")
+    octet = 10 + (int(uuid.uuid4().hex[:4], 16) % 240)
+    test_ip = f"203.0.113.{octet}"
+    marker = f"soclabsoar-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker, srcip=test_ip)
+    print("Generated Human-approved SOAR end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> RF + MBK -> Priority -> Analyst approval -> SOAR Gateway...")
+
+    result = wait_marker_priority(marker, test_ip, timeout=140)
+    if not result:
+        print("[FAIL] Prioritized alert was not persisted within the timeout.")
+        return 2
+    priority_result_id = str(result.get("priority_result_id"))
+    analyst = f"soclab-soar-{uuid.uuid4().hex[:6]}"
+    payload = {
+        "action_type": "REQUEST_RESPONSE",
+        "analyst_alias": analyst,
+        "note": "Automated MVP 0.8 smoke test: human-approval contract plus safe temporary response execution only.",
+        "response_action": "TEMP_BLOCK_IP",
+        "ttl_seconds": 120,
+    }
+    try:
+        action = console_request_json(f"/api/alerts/{priority_result_id}/actions", method="POST", payload=payload)
+    except Exception as exc:
+        print(f"[FAIL] Could not create approved response request through Analyst Console: {exc}")
+        return 2
+    request_id = str(action.get("response_request_id") or "")
+    if not request_id or action.get("status_after") != "RESPONSE_REQUESTED":
+        print("[FAIL] Analyst action did not create a SOAR response request.")
+        return 2
+
+    print("\n[OK] Human-in-the-Loop approval created a versioned SOAR response request.")
+    print(f"priority_result_id: {priority_result_id}")
+    print(f"trace_id: {result.get('trace_id')}")
+    print(f"ioc: {test_ip}")
+    print(f"analyst_alias: {analyst}")
+    print(f"analyst_action_id: {action.get('action_id')}")
+    print(f"response_request_id: {request_id}")
+    print(f"response_action: {action.get('response_action')}")
+    print(f"ttl_seconds: {action.get('ttl_seconds')}")
+    print(f"soar_policy_version: {action.get('soar_policy_version')}")
+
+    deadline = time.time() + (70 if mode == "LAB_SIMULATOR" else 40)
+    matched_request = None
+    matched_control = None
+    matched_execution = None
+    while time.time() < deadline:
+        try:
+            detail = console_request_json(f"/api/alerts/{priority_result_id}")
+        except Exception:
+            time.sleep(1)
+            continue
+        requests = detail.get("response_requests") or []
+        executions = detail.get("response_executions") or []
+        controls = detail.get("temporary_controls") or []
+        matched_request = next((x for x in requests if str(x.get("request_id")) == request_id), None)
+        matched_execution = next((x for x in executions if str(x.get("request_id")) == request_id), None)
+        matched_control = next((x for x in controls if str(x.get("request_id")) == request_id), None)
+        if matched_request:
+            status = str(matched_request.get("request_status"))
+            if mode == "LAB_SIMULATOR" and status == "SUCCEEDED" and matched_control and matched_control.get("active") is True:
+                break
+            if mode == "SHUFFLE_WEBHOOK" and status in {"DISPATCHED", "SUCCEEDED"}:
+                break
+            if status == "FAILED":
+                break
+        time.sleep(1)
+
+    if not matched_request:
+        print("[FAIL] Response request could not be read back from the Analyst Console API.")
+        return 2
+    status = str(matched_request.get("request_status"))
+    if status == "FAILED":
+        print(f"[FAIL] SOAR response request failed: {matched_request.get('last_error')}")
+        return 2
+
+    if mode == "LAB_SIMULATOR":
+        if status != "SUCCEEDED" or not matched_control or matched_control.get("active") is not True:
+            print(f"[FAIL] LAB_SIMULATOR did not produce an active temporary control. status={status}")
+            return 2
+        print("\n[OK] SOAR LAB_SIMULATOR executed the approved temporary response.")
+        print(f"execution_id: {matched_execution.get('execution_id') if matched_execution else None}")
+        print(f"executor_mode: {matched_request.get('executor_mode')}")
+        print(f"request_status: {status}")
+        print(f"control_id: {matched_control.get('control_id')}")
+        print(f"control_active: {str(matched_control.get('active')).lower()}")
+        print(f"control_expires_at: {matched_control.get('expires_at')}")
+        print("real_firewall_or_endpoint_modified: false")
+        print("[OK] Same trace links priority_result -> analyst approval -> response_request -> simulated execution.")
+        print("[INFO] This proves orchestration and audit behavior only; it is not a real containment action.")
+    else:
+        if status not in {"DISPATCHED", "SUCCEEDED"}:
+            print(f"[FAIL] Shuffle webhook request was not dispatched. status={status}")
+            return 2
+        print("\n[OK] Human-approved response was dispatched to the configured Shuffle webhook.")
+        print(f"request_status: {status}")
+        print(f"external_execution_id: {matched_request.get('external_execution_id')}")
+        if status == "DISPATCHED":
+            print("[INFO] Workflow completion requires Shuffle to POST the provided callback payload.")
+        else:
+            print("[OK] Shuffle callback completed the response request.")
+    return 0
+
+
+def soar_expire(_: argparse.Namespace) -> int:
+    try:
+        result = soar_request_json("/api/v1/maintenance/expire", method="POST", payload={}, timeout=8)
+    except Exception as exc:
+        print(f"[FAIL] {exc}")
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def test_soar(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "soar_gateway"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/soar_gateway/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT), env=env, text=True,
+    )
+    return cp.returncode
+
+
+def shuffle_compose_base() -> list[str]:
+    return ["docker", "compose", "--env-file", str(SHUFFLE_RUNTIME_ENV), "-p", "soclab-shuffle"]
+
+
+def shuffle_init(_: argparse.Namespace) -> int:
+    if SHUFFLE_RUNTIME_ENV.exists():
+        print(f"[OK] Existing Shuffle runtime env preserved: {SHUFFLE_RUNTIME_ENV}")
+        return 0
+    SHUFFLE.mkdir(parents=True, exist_ok=True)
+    (SHUFFLE / "data" / "apps").mkdir(parents=True, exist_ok=True)
+    (SHUFFLE / "data" / "files").mkdir(parents=True, exist_ok=True)
+    opensearch_password = "S0cLab!" + secrets.token_hex(14)
+    admin_password = "Adm1n!" + secrets.token_hex(14)
+    encryption_modifier = secrets.token_urlsafe(48)
+    api_key = str(uuid.uuid4())
+    lines = [
+        "# Generated locally by soclab.py; do not commit this file.",
+        f"SHUFFLE_VERSION={SHUFFLE_VERSION}",
+        "SHUFFLE_FRONTEND_PORT=3001",
+        "SHUFFLE_BACKEND_PORT=5001",
+        "SHUFFLE_OPENSEARCH_HOST_PORT=9201",
+        f"SHUFFLE_OPENSEARCH_PASSWORD={opensearch_password}",
+        f"OPENSEARCH_INITIAL_ADMIN_PASSWORD={opensearch_password}",
+        f"SHUFFLE_ENCRYPTION_MODIFIER={encryption_modifier}",
+        "SHUFFLE_DEFAULT_USERNAME=admin",
+        f"SHUFFLE_DEFAULT_PASSWORD={admin_password}",
+        f"SHUFFLE_DEFAULT_APIKEY={api_key}",
+        "OUTER_HOSTNAME=shuffle-backend",
+        "BACKEND_HOSTNAME=shuffle-backend",
+        "HTTP_PROXY=",
+        "HTTPS_PROXY=",
+        "SHUFFLE_PASS_WORKER_PROXY=true",
+        "SHUFFLE_PASS_APP_PROXY=false",
+        "",
+    ]
+    SHUFFLE_RUNTIME_ENV.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[OK] Generated Shuffle lab secrets: {SHUFFLE_RUNTIME_ENV}")
+    print("[INFO] Shuffle default username: admin")
+    print(f"[INFO] Shuffle generated lab password: {admin_password}")
+    print("[WARN] Store these credentials securely; they are for the local lab only.")
+    return 0
+
+
+def shuffle_up(_: argparse.Namespace) -> int:
+    if not SHUFFLE_RUNTIME_ENV.exists():
+        shuffle_init(argparse.Namespace())
+    print("[WARN] Shuffle on-prem is resource intensive. Official guidance recommends at least 8 GB RAM and >100 GB SSD for the full stack.")
+    run(shuffle_compose_base() + ["up", "-d"], cwd=SHUFFLE)
+    print("[INFO] Shuffle is starting. Open http://127.0.0.1:3001 when the frontend/backend are ready.")
+    print("[INFO] Create a Webhook-triggered workflow, then configure SHUFFLE_WEBHOOK_URL and SOAR_EXECUTION_MODE=SHUFFLE_WEBHOOK in infra/platform/pin.env.")
+    return 0
+
+
+def shuffle_status(_: argparse.Namespace) -> int:
+    if not SHUFFLE_RUNTIME_ENV.exists():
+        print("Shuffle runtime env not found. Run `python soclab.py shuffle-init` first.")
+        return 1
+    run(shuffle_compose_base() + ["ps"], cwd=SHUFFLE, check=False)
+    return 0
+
+
+def shuffle_open(_: argparse.Namespace) -> int:
+    url = "http://127.0.0.1:3001"
+    print(f"Shuffle SOAR: {url}")
+    try:
+        webbrowser.open(url, new=2)
+    except Exception:
+        pass
+    return 0
+
+
+def shuffle_down(_: argparse.Namespace) -> int:
+    if not SHUFFLE_RUNTIME_ENV.exists():
+        print("Shuffle runtime env not found; nothing managed from this folder.")
+        return 0
+    run(shuffle_compose_base() + ["down"], cwd=SHUFFLE, check=False)
+    return 0
+
+
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
     return 0
@@ -1876,6 +2194,8 @@ def status(_: argparse.Namespace) -> int:
         print("[WARN] Priority engine is not stable. Run `python soclab.py priority-logs`.")
     if container_state(ANALYST_CONSOLE_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Analyst Console is not stable. Run `python soclab.py console-logs`.")
+    if container_state(SOAR_GATEWAY_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] SOAR Gateway is not stable. Run `python soclab.py soar-logs`.")
     return 0
 
 
@@ -1906,7 +2226,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "--profile", "priority", "--profile", "console", "--profile", "soar", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -1916,7 +2236,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.7 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.8 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1936,7 +2256,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.7.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.8.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1953,7 +2273,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.7: analytics + priority + Human-in-the-Loop console").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.8: analytics + HITL + human-approved SOAR gateway").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -2007,6 +2327,20 @@ def build_parser() -> argparse.ArgumentParser:
     aa = sub.add_parser("analyst-actions", help="Show recent persisted Human-in-the-Loop audit actions")
     aa.add_argument("--limit", type=int, default=20)
     aa.set_defaults(func=analyst_actions)
+    sub.add_parser("soar-test", help="Prove human approval -> SOAR request -> safe execution end to end").set_defaults(func=soar_test)
+    sp = sub.add_parser("soar-peek", help="Show recent approved response requests and execution state")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.set_defaults(func=soar_peek)
+    sl = sub.add_parser("soar-logs", help="Show SOAR Gateway logs")
+    sl.add_argument("--tail", type=int, default=180)
+    sl.set_defaults(func=soar_logs)
+    sub.add_parser("soar-health", help="Show SOAR Gateway mode and health").set_defaults(func=soar_health)
+    sub.add_parser("soar-expire", help="Run temporary-control expiry maintenance now").set_defaults(func=soar_expire)
+    sub.add_parser("shuffle-init", help="Generate local secrets/config for optional Shuffle 2.2.1 stack").set_defaults(func=shuffle_init)
+    sub.add_parser("shuffle-up", help="Start optional local Shuffle SOAR stack (resource intensive)").set_defaults(func=shuffle_up)
+    sub.add_parser("shuffle-status", help="Show optional Shuffle stack status").set_defaults(func=shuffle_status)
+    sub.add_parser("shuffle-open", help="Open optional local Shuffle UI").set_defaults(func=shuffle_open)
+    sub.add_parser("shuffle-down", help="Stop optional local Shuffle stack without deleting data").set_defaults(func=shuffle_down)
 
     dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
     dp.add_argument("--limit", type=int, default=10)
@@ -2027,6 +2361,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-cluster", help="Run local MBK math/schema regression tests").set_defaults(func=test_cluster)
     sub.add_parser("test-priority", help="Run local explainable priority-policy regression tests").set_defaults(func=test_priority)
     sub.add_parser("test-console", help="Run local Human-in-the-Loop workflow regression tests").set_defaults(func=test_console)
+    sub.add_parser("test-soar", help="Run local SOAR request/policy regression tests").set_defaults(func=test_soar)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 

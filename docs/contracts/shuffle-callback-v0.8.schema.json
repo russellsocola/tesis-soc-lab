@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soclab:shuffle-callback:v0.8",
+  "title": "SOC Lab Shuffle Callback v0.8",
+  "type": "object",
+  "required": ["request_id", "status"],
+  "properties": {
+    "request_id": {"type": "string", "format": "uuid"},
+    "status": {"enum": ["SUCCEEDED", "FAILED"]},
+    "external_execution_id": {"type": ["string", "null"], "maxLength": 250},
+    "result": {"type": "object"},
+    "expires_at": {"type": ["string", "null"], "format": "date-time"}
+  },
+  "additionalProperties": false
+}

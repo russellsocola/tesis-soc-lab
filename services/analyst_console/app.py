@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from pathlib import Path
@@ -15,21 +16,27 @@ from pydantic import BaseModel, Field
 from workflow import (
     WORKFLOW_VERSION,
     STATUS_NEW,
+    ACTION_REQUEST_RESPONSE,
     closes_case,
     next_status,
     normalize_action,
 )
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
+SOAR_POLICY_VERSION = "soar-0.1.0-lab"
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://soclab:soclab_dev_only@postgres:5432/soclab")
 LAB_SECURITY_MODE = "LAB_ONLY_NO_AUTH"
+DEFAULT_RESPONSE_ACTION = "TEMP_BLOCK_IP"
+DEFAULT_RESPONSE_TTL_SECONDS = 300
+MIN_RESPONSE_TTL_SECONDS = 30
+MAX_RESPONSE_TTL_SECONDS = 3600
 
 app = FastAPI(
     title="SOC Lab Analyst Console API",
     version=APP_VERSION,
-    description="Laboratory Human-in-the-Loop API. No production authentication/RBAC is implemented in MVP 0.7.",
+    description="Laboratory Human-in-the-Loop API with approved response requests. No production authentication/RBAC is implemented.",
 )
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
@@ -54,6 +61,8 @@ class AnalystActionRequest(BaseModel):
     action_type: str = Field(min_length=2, max_length=40)
     analyst_alias: str = Field(min_length=1, max_length=80)
     note: str | None = Field(default=None, max_length=1200)
+    response_action: str | None = Field(default=None, max_length=40)
+    ttl_seconds: int | None = Field(default=None, ge=MIN_RESPONSE_TTL_SECONDS, le=MAX_RESPONSE_TTL_SECONDS)
 
 
 @app.get("/")
@@ -73,6 +82,7 @@ def health():
         "status": "ok",
         "version": APP_VERSION,
         "workflow_version": WORKFLOW_VERSION,
+        "soar_policy_version": SOAR_POLICY_VERSION,
         "security_mode": LAB_SECURITY_MODE,
     }
 
@@ -132,10 +142,15 @@ def list_alerts(
            p.policy_version, p.prioritized_at,
            p.result_payload #>> '{{inputs,wazuh,rule_description}}' AS rule_description,
            COALESCE(c.current_status,'NEW') AS workflow_status,
-           c.case_id, c.last_action_at
+           c.case_id, c.last_action_at,
+           rr.request_status AS response_status, rr.executor_mode AS response_executor_mode
       FROM priority_results p
       JOIN iocs i ON i.ioc_id=p.ioc_id
       LEFT JOIN alert_cases c ON c.priority_result_id=p.result_id
+      LEFT JOIN LATERAL (
+          SELECT request_status,executor_mode FROM response_requests r
+           WHERE r.priority_result_id=p.result_id ORDER BY r.created_at DESC LIMIT 1
+      ) rr ON TRUE
       {where}
      ORDER BY CASE p.priority_level
                 WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 ELSE 1 END DESC,
@@ -162,10 +177,35 @@ def alert_detail(priority_result_id: uuid.UUID):
     """
     actions_sql = """
     SELECT action_id, analyst_alias, action_type, status_before, status_after,
-           note, workflow_version, source, action_at
+           note, workflow_version, source, metadata, action_at
       FROM analyst_actions
      WHERE priority_result_id=%s
      ORDER BY action_at DESC
+    """
+    response_sql = """
+    SELECT request_id, requested_by_action_id, requested_action, target_type, target_value,
+           requested_ttl_seconds, approval_source, approval_workflow_version, soar_policy_version,
+           request_status, executor_mode, external_execution_id, dispatch_attempts, last_error,
+           created_at, dispatched_at, completed_at, expires_at
+      FROM response_requests
+     WHERE priority_result_id=%s
+     ORDER BY created_at DESC
+    """
+    execution_sql = """
+    SELECT e.execution_id,e.request_id,e.executor_mode,e.execution_status,e.external_execution_id,
+           e.result_payload,e.error_text,e.started_at,e.completed_at
+      FROM response_executions e
+      JOIN response_requests r ON r.request_id=e.request_id
+     WHERE r.priority_result_id=%s
+     ORDER BY e.started_at DESC
+    """
+    controls_sql = """
+    SELECT t.control_id,t.request_id,t.control_type,t.target_type,t.target_value,t.active,
+           t.activated_at,t.expires_at,t.deactivated_at,t.metadata
+      FROM temporary_controls t
+      JOIN response_requests r ON r.request_id=t.request_id
+     WHERE r.priority_result_id=%s
+     ORDER BY t.activated_at DESC
     """
     with connect() as conn, conn.cursor() as cur:
         cur.execute(sql, (priority_result_id,))
@@ -174,7 +214,19 @@ def alert_detail(priority_result_id: uuid.UUID):
             raise HTTPException(404, "priority result not found")
         cur.execute(actions_sql, (priority_result_id,))
         actions = cur.fetchall()
-    return {"alert": serialize(row), "actions": serialize(actions)}
+        cur.execute(response_sql, (priority_result_id,))
+        responses = cur.fetchall()
+        cur.execute(execution_sql, (priority_result_id,))
+        executions = cur.fetchall()
+        cur.execute(controls_sql, (priority_result_id,))
+        controls = cur.fetchall()
+    return {
+        "alert": serialize(row),
+        "actions": serialize(actions),
+        "response_requests": serialize(responses),
+        "response_executions": serialize(executions),
+        "temporary_controls": serialize(controls),
+    }
 
 
 @app.post("/api/alerts/{priority_result_id}/actions")
@@ -188,12 +240,33 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
         raise HTTPException(400, "analyst_alias cannot be blank")
     note = body.note.strip() if body.note else None
     action_id = uuid.uuid4()
+    response_request_id: uuid.UUID | None = None
+    response_action: str | None = None
+    ttl_seconds: int | None = None
+
+    if action == ACTION_REQUEST_RESPONSE:
+        response_action = (body.response_action or DEFAULT_RESPONSE_ACTION).strip().upper()
+        if response_action != DEFAULT_RESPONSE_ACTION:
+            raise HTTPException(400, "MVP 0.8 only supports TEMP_BLOCK_IP")
+        ttl_seconds = body.ttl_seconds or DEFAULT_RESPONSE_TTL_SECONDS
+        if ttl_seconds < MIN_RESPONSE_TTL_SECONDS or ttl_seconds > MAX_RESPONSE_TTL_SECONDS:
+            raise HTTPException(400, f"ttl_seconds must be between {MIN_RESPONSE_TTL_SECONDS} and {MAX_RESPONSE_TTL_SECONDS}")
 
     with connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT result_id FROM priority_results WHERE result_id=%s", (priority_result_id,))
-            if not cur.fetchone():
+            cur.execute(
+                """
+                SELECT p.result_id,p.ioc_id,i.ioc_type,i.normalized_value
+                  FROM priority_results p JOIN iocs i ON i.ioc_id=p.ioc_id
+                 WHERE p.result_id=%s
+                """,
+                (priority_result_id,),
+            )
+            priority_row = cur.fetchone()
+            if not priority_row:
                 raise HTTPException(404, "priority result not found")
+            if action == ACTION_REQUEST_RESPONSE and priority_row["ioc_type"] != "ipv4":
+                raise HTTPException(409, "MVP 0.8 response execution supports IPv4 IoCs only")
 
             cur.execute(
                 "SELECT case_id, current_status FROM alert_cases WHERE priority_result_id=%s FOR UPDATE",
@@ -217,6 +290,11 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
 
             client_address = request.client.host if request.client else None
             user_agent = request.headers.get("user-agent", "")[:500] or None
+            metadata = {
+                "soar_executed": False,
+                "scope": "MVP_0.8_HITL_APPROVAL",
+                "soar_request_created": action == ACTION_REQUEST_RESPONSE,
+            }
             cur.execute(
                 """
                 INSERT INTO analyst_actions(
@@ -227,10 +305,31 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
                 """,
                 (
                     action_id, case_id, priority_result_id, alias, action, before, after, note,
-                    WORKFLOW_VERSION, client_address, user_agent,
-                    '{"soar_executed":false,"scope":"MVP_0.7_HITL_ONLY"}',
+                    WORKFLOW_VERSION, client_address, user_agent, json.dumps(metadata),
                 ),
             )
+
+            if action == ACTION_REQUEST_RESPONSE:
+                response_request_id = uuid.uuid4()
+                cur.execute(
+                    """
+                    INSERT INTO response_requests(
+                        request_id,priority_result_id,case_id,requested_by_action_id,
+                        requested_action,target_type,target_value,requested_ttl_seconds,
+                        approval_source,approval_workflow_version,soar_policy_version
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'HUMAN_IN_THE_LOOP',%s,%s)
+                    """,
+                    (
+                        response_request_id, priority_result_id, case_id, action_id,
+                        response_action, priority_row["ioc_type"], priority_row["normalized_value"], ttl_seconds,
+                        WORKFLOW_VERSION, SOAR_POLICY_VERSION,
+                    ),
+                )
+                cur.execute(
+                    "UPDATE analyst_actions SET metadata=metadata || %s::jsonb WHERE action_id=%s",
+                    (json.dumps({"response_request_id": str(response_request_id)}), action_id),
+                )
+
             cur.execute(
                 """
                 UPDATE alert_cases
@@ -253,4 +352,8 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
         "status_after": after,
         "workflow_version": WORKFLOW_VERSION,
         "soar_executed": False,
+        "response_request_id": str(response_request_id) if response_request_id else None,
+        "response_action": response_action,
+        "ttl_seconds": ttl_seconds,
+        "soar_policy_version": SOAR_POLICY_VERSION if response_request_id else None,
     }

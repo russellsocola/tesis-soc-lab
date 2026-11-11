@@ -36,7 +36,7 @@ async function loadQueue(){
     <td><b>${fmt(x.priority_score)}</b></td><td class="ioc-value">${esc(x.normalized_value)}</td>
     <td title="${esc(x.rule_description)}">${esc(x.wazuh_rule_level)} · ${esc((x.rule_description||'').slice(0,28))}</td>
     <td>${fmt(Number(x.rf_probability)*100,1)}%</td><td>${fmt(Number(x.mbk_anomaly_signal)*100,1)}%</td>
-    <td><span class="badge status">${esc(x.workflow_status)}</span></td><td>${when(x.prioritized_at)}</td></tr>`).join('');
+    <td><span class="badge status">${esc(x.workflow_status)}</span>${x.response_status?`<small style="display:block;margin-top:4px;color:var(--muted)">${esc(x.response_status)}</small>`:''}</td><td>${when(x.prioritized_at)}</td></tr>`).join('');
   body.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click',()=>openDetail(tr.dataset.id)));
 }
 
@@ -57,11 +57,28 @@ function actionButtons(status){
   return (allowed[status]||[]).map(a=>`<button class="${defs[a][1]}" data-action="${a}">${defs[a][0]}</button>`).join('');
 }
 
+function soarSection(requests, executions, controls){
+  if(!requests.length) return `<section class="section"><h3>Respuesta SOAR</h3><p style="color:var(--muted);font-size:12px">Sin solicitud de respuesta. En MVP 0.8 una solicitud crea una acción temporal aprobada; LAB_SIMULATOR es el modo por defecto.</p></section>`;
+  const r=requests[0]; const e=executions.find(x=>x.request_id===r.request_id); const c=controls.find(x=>x.request_id===r.request_id);
+  return `<section class="section"><h3>Respuesta SOAR · <span class="badge status">${esc(r.request_status)}</span></h3>
+    <div class="signal-grid">
+      <div class="signal"><span>Acción</span><b>${esc(r.requested_action)}</b></div>
+      <div class="signal"><span>Executor</span><b>${esc(r.executor_mode||'PENDING')}</b></div>
+      <div class="signal"><span>TTL</span><b>${esc(r.requested_ttl_seconds)} s</b></div>
+      <div class="signal"><span>Control</span><b>${c ? (c.active?'ACTIVE':'INACTIVE') : '–'}</b></div>
+    </div>
+    <p style="margin-top:9px;color:var(--muted);font-size:11px">Solicitud: ${esc(r.request_id)}${r.expires_at?` · expira ${when(r.expires_at)}`:''}</p>
+    ${e?`<p style="margin-top:5px;color:var(--muted);font-size:11px">Ejecución: ${esc(e.execution_id)} · ${esc(e.execution_status)}</p>`:''}
+    ${r.last_error?`<p class="error" style="margin-top:8px">${esc(r.last_error)}</p>`:''}
+    <p style="margin-top:8px;color:var(--muted);font-size:11px">LAB_SIMULATOR no modifica firewall, endpoint ni red. SHUFFLE_WEBHOOK requiere configuración explícita.</p>
+  </section>`;
+}
+
 async function openDetail(id){
   selectedId=id; await loadQueue();
   const d=await api('/api/alerts/'+id); const a=d.alert; const p=a.result_payload||{};
-  const inp=p.inputs||{}; const pr=p.priority||{}; const comp=pr.component_points||a.component_scores||{};
-  const actions=d.actions||[];
+  const pr=p.priority||{}; const comp=pr.component_points||a.component_scores||{};
+  const actions=d.actions||[]; const responses=d.response_requests||[]; const executions=d.response_executions||[]; const controls=d.temporary_controls||[];
   $('detailPanel').innerHTML=`<div class="detail-content">
     <div class="detail-top"><div><span class="badge ${a.priority_level}">${a.priority_level}</span><div class="ioc-value">${esc(a.normalized_value)}</div><small>${esc(a.ioc_type)} · ${esc(a.trace_id)}</small></div><div class="score">${fmt(a.priority_score)}</div></div>
     <section class="section"><h3>Señales analíticas</h3><div class="signal-grid">
@@ -75,7 +92,8 @@ async function openDetail(id){
     </div><p style="margin-top:9px;color:var(--muted);font-size:11px">Política: ${esc(a.policy_version)} · cálculo ${fmt(a.calculation_latency_ms,4)} ms</p></section>
     <section class="section action-box"><h3>Human-in-the-Loop · <span class="badge status">${esc(a.workflow_status)}</span></h3>
       <textarea id="actionNote" maxlength="1200" placeholder="Justificación / nota del analista (recomendado)"></textarea>
-      <div class="action-buttons">${actionButtons(a.workflow_status)}</div><p id="actionMsg" style="font-size:11px;margin-top:8px;color:var(--muted)">MVP 0.7 registra intención humana; no ejecuta SOAR.</p></section>
+      <div class="action-buttons">${actionButtons(a.workflow_status)}</div><p id="actionMsg" style="font-size:11px;margin-top:8px;color:var(--muted)">Solicitar respuesta crea TEMP_BLOCK_IP con TTL 300 s; no hay bloqueo permanente automático.</p></section>
+    ${soarSection(responses,executions,controls)}
     <section class="section"><h3>Historial de decisiones</h3><div class="history">${actions.length?actions.map(x=>`<div class="history-item"><b>${esc(x.action_type)} · ${esc(x.analyst_alias)}</b><small>${esc(x.status_before)} → ${esc(x.status_after)} · ${when(x.action_at)}</small>${x.note?`<small>${esc(x.note)}</small>`:''}</div>`).join(''):'<p style="color:var(--muted);font-size:12px">Sin acciones registradas.</p>'}</div></section>
   </div>`;
   document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>submitAction(id,b.dataset.action)));
@@ -85,8 +103,9 @@ async function submitAction(id, action){
   saveAnalyst(); const msg=$('actionMsg');
   try{
     const payload={action_type:action, analyst_alias:$('analyst').value.trim()||'analyst-lab', note:$('actionNote').value.trim()||null};
-    await api(`/api/alerts/${id}/actions`,{method:'POST',body:JSON.stringify(payload)});
-    msg.className='ok';msg.textContent='Decisión registrada con trazabilidad.';
+    if(action==='REQUEST_RESPONSE'){payload.response_action='TEMP_BLOCK_IP';payload.ttl_seconds=300;}
+    const result=await api(`/api/alerts/${id}/actions`,{method:'POST',body:JSON.stringify(payload)});
+    msg.className='ok';msg.textContent=result.response_request_id?'Solicitud SOAR aprobada y registrada; esperando ejecución.':'Decisión registrada con trazabilidad.';
     await Promise.all([loadStats(),loadQueue()]); await openDetail(id);
   }catch(e){msg.className='error';msg.textContent=e.message;}
 }
@@ -95,4 +114,4 @@ async function refresh(){
   try{await Promise.all([loadStats(),loadQueue()]); if(selectedId) await openDetail(selectedId);}catch(e){$('queueBody').innerHTML=`<tr><td colspan="8" class="empty error">${esc(e.message)}</td></tr>`;}
 }
 $('refreshBtn').addEventListener('click',refresh); $('priorityFilter').addEventListener('change',refresh); $('statusFilter').addEventListener('change',refresh);
-refresh(); setInterval(()=>{if(!document.hidden) Promise.all([loadStats(),loadQueue()]).catch(()=>{});},15000);
+refresh(); setInterval(()=>{if(!document.hidden) Promise.all([loadStats(),loadQueue()]).catch(()=>{});},10000);

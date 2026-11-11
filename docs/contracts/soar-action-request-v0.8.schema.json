@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:soclab:soar-action-request:v0.8",
+  "title": "SOC Lab SOAR Action Request v0.8",
+  "type": "object",
+  "required": ["schema_version", "soar_policy_version", "request_id", "priority_result_id", "trace_id", "ioc_id", "approval", "response"],
+  "properties": {
+    "schema_version": {"const": "0.8.0"},
+    "soar_policy_version": {"const": "soar-0.1.0-lab"},
+    "request_id": {"type": "string", "format": "uuid"},
+    "priority_result_id": {"type": "string", "format": "uuid"},
+    "trace_id": {"type": "string", "format": "uuid"},
+    "ioc_id": {"type": "string", "format": "uuid"},
+    "approval": {
+      "type": "object",
+      "required": ["source", "analyst_alias", "action_id", "workflow_version"],
+      "properties": {
+        "source": {"const": "HUMAN_IN_THE_LOOP"},
+        "analyst_alias": {"type": "string", "minLength": 1},
+        "action_id": {"type": "string", "format": "uuid"},
+        "workflow_version": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "response": {
+      "type": "object",
+      "required": ["action", "target_type", "target_value", "ttl_seconds", "temporary", "lab_scope"],
+      "properties": {
+        "action": {"const": "TEMP_BLOCK_IP"},
+        "target_type": {"const": "ipv4"},
+        "target_value": {"type": "string"},
+        "ttl_seconds": {"type": "integer", "minimum": 30, "maximum": 3600},
+        "temporary": {"const": true},
+        "lab_scope": {"const": true}
+      },
+      "additionalProperties": true
+    },
+    "executor_mode": {"enum": ["LAB_SIMULATOR", "SHUFFLE_WEBHOOK"]},
+    "callback": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string"},
+        "header": {"const": "X-SOC-LAB-Callback-Token"},
+        "token": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

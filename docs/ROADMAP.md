@@ -26,3 +26,11 @@ Shuffle SOAR + acciones simuladas/temporales + aprobación/rechazo HITL antes de
 
 ## MVP 0.9
 Instrumentación y experimentos reproducibles: Accuracy/Macro-F1, FPR/FNR, Silhouette, latencia, MTTD y MTTR.
+
+## MVP 0.8 — completed in package
+
+- Human-approved SOAR request entity.
+- Safe `LAB_SIMULATOR` with temporary TTL-bound controls.
+- `soc.actions.requested` / `soc.actions.results`.
+- Optional Shuffle Webhook adapter and separate on-prem stack.
+- Next: MVP 0.9 experimental instrumentation (MTTD/MTTR/p95).
