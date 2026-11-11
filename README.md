@@ -1,4 +1,7 @@
-# tesis-soc-lab — MVP 0.3
+# tesis-soc-lab — MVP 0.3.1
+
+> **0.3.1 hotfix:** corrige la persistencia del primer mensaje en el normalizador (`parse_ts`). No elimines volúmenes ni topics. Ejecuta `python soclab.py platform-up` para reconstruir el normalizer y luego `python soclab.py ioc-test`.
+
 
 **Normalización y persistencia trazable de IoCs sobre el sandbox Wazuh + Kafka.**
 

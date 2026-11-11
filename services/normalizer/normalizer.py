@@ -23,7 +23,7 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("soclab.normalizer")
 
-from ioc_utils import Candidate, extract_iocs
+from ioc_utils import Candidate, extract_iocs, parse_ts
 
 
 def connect_db() -> psycopg.Connection:

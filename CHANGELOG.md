@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 — Normalizer persistence hotfix
+
+- Fixes the first-message persistence failure in `soclab-normalizer`.
+- Imports `parse_ts` into `normalizer.py`.
+- Adds the missing `datetime as dt` import used by `ioc_utils.parse_ts`.
+- Adds regression tests for timestamp parsing and the normalizer import contract.
+- No schema, Kafka topic, Wazuh, PostgreSQL volume, or contract changes are required.
+- Existing failed/uncommitted Kafka records can be replayed after the normalizer is rebuilt.
+
 ## 0.3.0 — normalización y persistencia de IoCs
 
 - Agrega PostgreSQL `17.11` como estado operacional del prototipo.
