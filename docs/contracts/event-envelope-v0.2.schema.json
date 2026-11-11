@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://soclab.local/contracts/event-envelope-v0.2.schema.json",
+  "title": "SOC Lab Wazuh Alert Envelope v0.2",
+  "type": "object",
+  "required": ["schema_version", "trace_id", "event_id", "source", "published_at", "agent", "rule", "raw"],
+  "properties": {
+    "schema_version": {"const": "0.2.0"},
+    "trace_id": {"type": "string", "format": "uuid"},
+    "event_id": {"type": "string", "minLength": 1},
+    "source": {"const": "wazuh"},
+    "observed_at": {"type": ["string", "null"]},
+    "published_at": {"type": "string"},
+    "agent": {
+      "type": "object",
+      "properties": {
+        "id": {"type": ["string", "null"]},
+        "name": {"type": ["string", "null"]},
+        "ip": {"type": ["string", "null"]}
+      }
+    },
+    "rule": {
+      "type": "object",
+      "properties": {
+        "id": {"type": ["string", "number", "null"]},
+        "level": {"type": ["integer", "number", "null"]},
+        "description": {"type": ["string", "null"]},
+        "groups": {"type": "array"},
+        "mitre": {"type": "object"}
+      }
+    },
+    "decoder": {"type": "object"},
+    "location": {"type": ["string", "null"]},
+    "data": {"type": "object"},
+    "full_log": {"type": ["string", "null"]},
+    "wazuh": {"type": "object"},
+    "raw": {"type": "object"}
+  },
+  "additionalProperties": true
+}

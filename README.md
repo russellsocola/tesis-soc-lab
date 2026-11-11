@@ -1,198 +1,305 @@
-# tesis-soc-lab — MVP 0.1
+# tesis-soc-lab — MVP 0.2
 
-**Infrastructure baseline for the SIEM/SOAR/UEBA thesis sandbox.**
+**Wazuh alert export to Apache Kafka for the SIEM/SOAR/UEBA thesis sandbox.**
 
-This first cumulative increment establishes a reproducible Wazuh laboratory. It is intentionally narrow: prove that telemetry can reach an official Wazuh single-node deployment before adding Kafka, persistence, ML, SOAR and the analyst frontend.
+MVP 0.2 is cumulative: it keeps the Wazuh laboratory from MVP 0.1 and adds an internal Kafka event bus plus a project-owned read-only ingest bridge.
 
-## What this ZIP delivers
-
-- reproducible pin to **Wazuh 4.14.9**;
-- official single-node Wazuh stack fetched from upstream;
-- self-signed certificate generation using the official stack;
-- optional official Wazuh agent patched only at bootstrap time for the lab;
-- controlled synthetic SSH-failure log source;
-- cross-platform Python CLI (`soclab.py`);
-- architecture, ADR, roadmap and thesis-evidence template.
-
-No institutional data is included or required.
-
-## Why vendor Wazuh at runtime?
-
-The official Wazuh Docker repository contains the authoritative Compose/configuration files and changes over time. Copying that whole tree into every incremental ZIP would be wasteful and harder to audit. Instead, `soclab.py bootstrap` checks out exactly the version in `infra/wazuh/pin.env`.
-
-## Requirements
-
-The official Wazuh single-node Docker deployment currently requires at least **4 CPU cores, 8 GB RAM and 50 GB disk**, plus Docker, Docker Compose and Git. For the complete future thesis stack (Wazuh + Kafka + database + services + Shuffle), plan for more memory than this baseline.
-
-Also configure the Linux Docker host with:
-
-```bash
-sudo sysctl -w vm.max_map_count=262144
-```
-
-On Docker Desktop/Windows this setting applies to the WSL2/Linux Docker host. If `wazuh.indexer` exits early, verify this value first.
-
-## Quick start
-
-Run from the extracted project root.
-
-### 1) Diagnose the machine
-
-```bash
-python soclab.py doctor
-```
-
-Do not continue if Docker/Git/Compose are reported as `FAIL`.
-
-### 2) Fetch the pinned Wazuh stack
-
-```bash
-python soclab.py bootstrap
-```
-
-Expected checkout: `v4.14.9`.
-
-### 3) Start Wazuh central components
-
-```bash
-python soclab.py up
-```
-
-This generates self-signed certificates on first execution and then starts the official single-node stack.
-
-Open:
+## What is proven in this increment
 
 ```text
-https://localhost
-```
-
-The upstream laboratory defaults for this pinned stack are:
-
-```text
-user: admin
-password: SecretPassword
-```
-
-These credentials are acceptable only for this isolated local sandbox. Do not expose the dashboard to a shared/untrusted network with defaults.
-
-### 4) Start the laboratory agent
-
-```bash
-python soclab.py agent
-```
-
-The command applies a **local, traceable patch** to the fetched official agent example:
-
-- manager endpoint -> `host.docker.internal`;
-- Linux host-gateway alias for portability;
-- read-only lab concept: monitor `/var/log/soc-lab/synthetic.log` (the host folder is mounted into the agent container).
-
-Then open **Agent management > Summary** in Wazuh and confirm the agent becomes active.
-
-### 5) Generate a controlled event
-
-```bash
-python soclab.py generate
-```
-
-The generated line uses the documentation-only IP `203.0.113.10` and mimics an SSH authentication failure. In Wazuh, search for:
-
-```text
-203.0.113.10
-```
-
-or:
-
-```text
-invalid user soclab
-```
-
-If it is not visible immediately, inspect agent/manager status and give the pipeline a short moment to process the new line.
-
-### 6) Capture thesis evidence
-
-Use:
-
-```text
-docs/evidence/MVP-0.1-evidence-template.md
-```
-
-The goal is not merely to make containers run; it is to preserve evidence that the construction step is reproducible.
-
-## Useful commands
-
-```bash
-python soclab.py status
-python soclab.py logs
-python soclab.py down
-```
-
-`down` preserves Docker volumes.
-
-A destructive reset requires explicit confirmation:
-
-```bash
-python soclab.py reset --yes
-```
-
-## Expected MVP 0.1 result
-
-```text
-synthetic.log
-      |
-      v
-Wazuh Agent
-      |
-      v
-Wazuh Manager -> Wazuh Indexer -> Wazuh Dashboard
-```
-
-Acceptance is reached when the dashboard is available, the agent is active, and the generated event can be located.
-
-## Next increment — MVP 0.2
-
-The next cumulative ZIP will keep this baseline and add:
-
-```text
-Wazuh alert
+controlled log
     |
     v
-Integration Bridge
+Wazuh Agent
+    |
+    v
+Wazuh Manager -> rules / L1 correlation -> Wazuh Dashboard
+    |
+    v
+alerts.json
+    |
+    v
+SOC Lab ingest bridge
     |
     v
 Kafka: soc.alerts.raw
 ```
 
-It will define the first event-envelope contract, Kafka topics, retention for the sandbox, DLQ behavior, and an end-to-end trace ID so the same alert can be proven in Wazuh and Kafka.
+Kafka remains **after** Wazuh. It is not inserted between Wazuh agents and the manager.
 
-See `docs/ROADMAP.md` for the full sequence.
+## Versions pinned by this ZIP
+
+- Wazuh Docker: **4.14.9**
+- Apache Kafka JVM image: **4.3.2**
+- `kafka-python`: **3.0.12**
+
+## If MVP 0.1 is already running
+
+You do **not** need to destroy it.
+
+Extract MVP 0.2 to a new folder and run:
+
+```powershell
+python soclab.py doctor
+python soclab.py kafka-up
+python soclab.py kafka-test
+```
+
+`kafka-up` discovers the Docker volume containing the running Wazuh `alerts.json`. `generate` and `kafka-test` also try to reuse the host log directory mounted by the already-running `soclab-agent` project, so the new ZIP can coexist with your existing MVP 0.1 folder.
+
+If automatic reuse of the old agent bind mount is not possible on a particular Docker Desktop installation, bootstrap/start the agent from the new folder once:
+
+```powershell
+python soclab.py bootstrap
+python soclab.py agent
+```
+
+The central Wazuh stack can stay running.
+
+## Fresh installation
+
+For a fresh machine:
+
+```text
+python soclab.py doctor
+python soclab.py bootstrap
+python soclab.py up
+python soclab.py agent
+python soclab.py generate
+python soclab.py kafka-up
+python soclab.py kafka-test
+```
+
+### Wazuh dashboard
+
+```text
+https://localhost
+```
+
+Pinned upstream lab defaults:
+
+```text
+admin / SecretPassword
+```
+
+Use these only inside the isolated sandbox.
+
+## MVP 0.2 commands
+
+### Start Kafka + bridge
+
+```powershell
+python soclab.py kafka-up
+```
+
+The command:
+
+1. discovers the Wazuh Docker volume that contains `/var/ossec/logs`;
+2. creates the runtime Compose environment;
+3. starts `apache/kafka:4.3.2` in single-node KRaft mode;
+4. builds/starts `soclab-ingest-bridge`;
+5. creates `soc.alerts.raw` with 72-hour retention;
+6. creates `soc.dlq` with 7-day retention.
+
+### End-to-end acceptance test
+
+```powershell
+python soclab.py kafka-test
+```
+
+A unique SSH-failure marker is appended to the laboratory log. The CLI waits until the corresponding Wazuh alert is observed in `soc.alerts.raw` and prints:
+
+- `trace_id`;
+- original Wazuh `event_id`;
+- rule ID and description;
+- agent ID/name;
+- Kafka topic.
+
+A successful result is the acceptance evidence for MVP 0.2.
+
+### Inspect Kafka records
+
+```powershell
+python soclab.py kafka-peek --tail 3
+```
+
+### Inspect topics
+
+```powershell
+python soclab.py kafka-topics
+```
+
+### Inspect bridge logs
+
+```powershell
+python soclab.py bridge-logs --tail 100
+```
+
+A healthy bridge will produce log lines similar to:
+
+```text
+published topic=soc.alerts.raw trace_id=... wazuh_event_id=... rule_id=... level=... agent_id=001
+```
+
+### Container status
+
+```powershell
+python soclab.py status
+```
+
+This now reports three Compose projects:
+
+- `soclab-wazuh`
+- `soclab-agent`
+- `soclab-platform`
+
+### Stop only the new platform layer
+
+```powershell
+python soclab.py kafka-down
+```
+
+This preserves Kafka/bridge volumes.
+
+## Bridge behavior
+
+The bridge mounts the Wazuh logs Docker volume **read-only** and follows:
+
+```text
+/var/ossec/logs/alerts/alerts.json
+```
+
+On its first start it seeks to the current end of the file. This prevents old Wazuh alerts from flooding the new topic. It persists its byte offset in a separate project-owned Docker volume and resumes from that position after restart.
+
+If Wazuh rotates/truncates the alert file, the bridge detects the change and follows the current file.
+
+## Event contract
+
+The Kafka record is not an arbitrary copy. MVP 0.2 introduces a project-owned contract:
+
+```text
+docs/contracts/event-envelope-v0.2.schema.json
+```
+
+Important fields:
+
+```text
+schema_version
+trace_id
+event_id
+source
+observed_at
+published_at
+agent
+rule
+data
+full_log
+raw
+```
+
+`trace_id` is deterministic for a given Wazuh alert and will become the correlation key for the normalizer, ML, priority and SOAR increments.
+
+For this early laboratory increment the original Wazuh record is preserved in `raw`. In later increments we can separate compact operational records from long-term evidence to reduce message size.
+
+## Retention decisions
+
+| Topic | Retention |
+|---|---:|
+| `soc.alerts.raw` | 72 hours |
+| `soc.dlq` | 7 days |
+
+These are sandbox engineering defaults, not sector-defense requirements or measured thesis results.
+
+## Local tests included
+
+The event-envelope builder can be tested without Docker/Kafka:
+
+```powershell
+python soclab.py test-bridge
+```
+
+## Thesis evidence
+
+After a successful test complete:
+
+```text
+docs/evidence/MVP-0.2-evidence-template.md
+```
+
+Save at minimum:
+
+1. Wazuh agent active screenshot;
+2. Wazuh event or Threat Hunting result for the unique marker;
+3. `python soclab.py status` output;
+4. `python soclab.py kafka-topics` output;
+5. successful `python soclab.py kafka-test` output;
+6. bridge log showing the matching `trace_id`.
 
 ## Troubleshooting
 
-### Wazuh indexer repeatedly exits
+### `Could not discover the Wazuh logs Docker volume`
 
-Check `vm.max_map_count` on the Linux Docker host and ensure it is at least `262144`.
+Confirm the central MVP 0.1 Wazuh stack is still running:
 
-### Port 443/1514/1515/55000/9200 is already used
-
-Stop the conflicting service or an older Wazuh stack. `python soclab.py doctor` reports the common TCP conflicts.
-
-### Dashboard is initially not ready
-
-The indexer can take time to initialize. Check:
-
-```bash
+```powershell
 python soclab.py status
-python soclab.py logs
 ```
 
-### Agent does not register
+The original stack must use Compose project `soclab-wazuh`, which is the default generated by MVP 0.1.
 
-1. verify the central stack is healthy;
-2. verify host ports 1514 and 1515 are reachable;
-3. run `python soclab.py status`;
-4. inspect the agent logs with Docker Compose from `vendor/wazuh-docker/wazuh-agent` if needed.
+### Kafka does not become healthy
 
-## Design rule for future increments
+```powershell
+python soclab.py kafka-logs kafka --tail 200
+```
 
-Do **not** place Kafka or the thesis API gateway in front of Wazuh agent ingestion. Wazuh remains the L1 SIEM/correlation boundary. Kafka will be added **after** Wazuh correlation to decouple the project-owned analytical pipeline.
+Also verify port `9092` is not occupied by another broker.
+
+### Bridge is running but no messages arrive
+
+Run:
+
+```powershell
+python soclab.py bridge-logs --tail 200
+python soclab.py generate
+```
+
+Then first confirm the new event appears in Wazuh. The bridge only receives Wazuh **alerts**, not every raw line; Wazuh must decode/match the log and write it to `alerts.json`.
+
+### `kafka-test` generates an event but Wazuh never sees it
+
+If you extracted MVP 0.2 into a separate folder and Docker Desktop does not expose the old bind-mount source path to Python, reattach the agent to the new project folder:
+
+```powershell
+python soclab.py bootstrap
+python soclab.py agent
+```
+
+Then retry.
+
+## What MVP 0.2 intentionally does not contain
+
+- PostgreSQL;
+- IoC extraction/normalization;
+- Random Forest;
+- Mini-Batch K-Means;
+- priority score;
+- thesis frontend;
+- Shuffle SOAR.
+
+Those components are introduced incrementally after this event-distribution path is proven.
+
+## Next increment — MVP 0.3
+
+```text
+soc.alerts.raw
+      |
+      v
+normalizer / IoC extractor
+      |
+      +--> PostgreSQL operational state
+      |
+      +--> soc.ioc.normalized
+```
+
+MVP 0.3 will introduce the first persistent project database, the IoC observation/freshness model, TTL/validity fields and a basic read API for downstream frontend work.

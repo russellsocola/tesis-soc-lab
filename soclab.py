@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""SOC Lab bootstrap CLI — MVP 0.1.
+"""SOC Lab incremental bootstrap CLI — MVP 0.2.
 
-Standard-library-only helper for a reproducible Wazuh laboratory baseline.
-It deliberately does not bundle Wazuh source/configuration; the official repository
-is cloned at a pinned tag.
+MVP 0.1: reproducible Wazuh laboratory baseline.
+MVP 0.2: Wazuh alerts -> project-owned bridge -> Apache Kafka.
+
+The helper intentionally keeps Wazuh as the L1 SIEM/correlation boundary. Kafka is
+added after Wazuh correlation and is not placed in front of agent ingestion.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import platform
 import shutil
@@ -19,20 +22,26 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PIN_FILE = ROOT / "infra" / "wazuh" / "pin.env"
+PLATFORM_PIN_FILE = ROOT / "infra" / "platform" / "pin.env"
 VENDOR = ROOT / "vendor" / "wazuh-docker"
 SINGLE = VENDOR / "single-node"
 AGENT = VENDOR / "wazuh-agent"
+PLATFORM = ROOT / "infra" / "platform"
+PLATFORM_RUNTIME_ENV = PLATFORM / ".env.runtime"
 LAB_LOG_DIR = ROOT / "lab" / "logs"
 SYNTHETIC_LOG = LAB_LOG_DIR / "synthetic.log"
 
 
-def load_pin() -> dict[str, str]:
+def load_env_file(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
-    for raw in PIN_FILE.read_text(encoding="utf-8").splitlines():
+    if not path.exists():
+        return data
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -41,17 +50,36 @@ def load_pin() -> dict[str, str]:
     return data
 
 
-PIN = load_pin()
+PIN = load_env_file(PIN_FILE)
+PLATFORM_PIN = load_env_file(PLATFORM_PIN_FILE)
 REPO = PIN["WAZUH_DOCKER_REPO"]
 VERSION = PIN["WAZUH_VERSION"]
 WAZUH_PROJECT = PIN.get("WAZUH_COMPOSE_PROJECT", "soclab-wazuh")
 AGENT_PROJECT = PIN.get("WAZUH_AGENT_PROJECT", "soclab-agent")
+PLATFORM_PROJECT = PLATFORM_PIN.get("PLATFORM_COMPOSE_PROJECT", "soclab-platform")
+KAFKA_IMAGE = PLATFORM_PIN.get("KAFKA_IMAGE", "apache/kafka:4.3.2")
+KAFKA_PYTHON_VERSION = PLATFORM_PIN.get("KAFKA_PYTHON_VERSION", "3.0.12")
+KAFKA_CONTAINER = "soclab-kafka"
+BRIDGE_CONTAINER = "soclab-ingest-bridge"
+RAW_TOPIC = "soc.alerts.raw"
+DLQ_TOPIC = "soc.dlq"
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
     pretty = " ".join(cmd)
     print(f"\n$ {pretty}")
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=check, text=True)
+
+
+def run_capture(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
 
 
 def capture(cmd: list[str], cwd: Path | None = None) -> str:
@@ -79,11 +107,39 @@ def port_free(port: int) -> bool:
         s.close()
 
 
+def docker_project_containers(project: str) -> list[str]:
+    if not have("docker"):
+        return []
+    cp = run_capture(
+        ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}}"],
+        check=False,
+    )
+    return [x.strip() for x in cp.stdout.splitlines() if x.strip()]
+
+
+def print_project_status(project: str, title: str) -> None:
+    print(f"\n--- {title} ({project}) ---")
+    cp = run_capture(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--format",
+            "table {{.Names}}\t{{.Status}}\t{{.Ports}}",
+        ],
+        check=False,
+    )
+    print(cp.stdout.strip() or "No containers found.")
+
+
 def doctor(_: argparse.Namespace) -> int:
-    print("SOC Lab doctor — MVP 0.1")
+    print("SOC Lab doctor — MVP 0.2")
     print(f"OS: {platform.platform()}")
     print(f"Python: {sys.version.split()[0]}")
     print(f"Pinned Wazuh: {VERSION}")
+    print(f"Pinned Kafka: {KAFKA_IMAGE}")
     failures = 0
 
     for name in ("git", "docker"):
@@ -97,21 +153,21 @@ def doctor(_: argparse.Namespace) -> int:
 
     if have("docker"):
         try:
-            run(["docker", "info"], check=True)
+            subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             print("[OK] Docker daemon reachable")
         except Exception:
             print("[FAIL] Docker daemon is not reachable. Start Docker Engine/Desktop.")
             failures += 1
 
-    required_ports = [443, 1514, 1515, 55000, 9200]
+    required_ports = [443, 1514, 1515, 55000, 9200, 9092]
     busy = [p for p in required_ports if not port_free(p)]
     if busy:
-        print(f"[WARN] Ports already in use: {busy}. This is expected if Wazuh is already running.")
+        print(f"[WARN] Ports already in use: {busy}. This is expected for an already-running lab.")
     else:
-        print("[OK] Wazuh TCP ports appear free")
+        print("[OK] Common Wazuh/Kafka TCP ports appear free")
 
     free_gb = shutil.disk_usage(ROOT).free / (1024 ** 3)
-    print(f"[{'OK' if free_gb >= 50 else 'WARN'}] Free disk: {free_gb:.1f} GB (Wazuh recommends >= 50 GB)")
+    print(f"[{'OK' if free_gb >= 50 else 'WARN'}] Free disk: {free_gb:.1f} GB (Wazuh baseline target >= 50 GB)")
 
     if platform.system() == "Linux" and have("sysctl"):
         try:
@@ -121,12 +177,12 @@ def doctor(_: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"[WARN] Could not inspect vm.max_map_count: {exc}")
     elif platform.system() == "Windows":
-        print("[INFO] Docker Desktop/WSL2 users: ensure vm.max_map_count >= 262144 inside the Linux Docker host.")
+        print("[INFO] Docker Desktop/WSL2 users: vm.max_map_count applies inside the Linux Docker host.")
 
     if failures:
         print(f"\nDoctor found {failures} blocking prerequisite(s).")
         return 1
-    print("\nEnvironment is ready for bootstrap.")
+    print("\nEnvironment is ready.")
     return 0
 
 
@@ -190,7 +246,7 @@ def up(_: argparse.Namespace) -> int:
     if wait_dashboard():
         print("[OK] Wazuh dashboard responds at https://localhost")
     else:
-        print("[WARN] Dashboard did not respond within the wait window. Use `python soclab.py status` and inspect logs.")
+        print("[WARN] Dashboard did not respond within the wait window. Use `python soclab.py status`.")
     print("Default upstream lab credentials: admin / SecretPassword. Change them before any non-local use.")
     return 0
 
@@ -203,7 +259,6 @@ def _locate_agent_conf() -> Path:
         nested = candidate / "ossec.conf"
         if nested.is_file():
             return nested
-    # Fallback for future upstream layout changes.
     matches = list((AGENT / "config").rglob("ossec.conf")) if (AGENT / "config").exists() else []
     if len(matches) == 1:
         return matches[0]
@@ -236,7 +291,7 @@ def patch_agent() -> None:
     marker = "/var/log/soc-lab/synthetic.log"
     if marker not in ctext:
         block = """
-  <!-- SOC-LAB-MVP-0.1: controlled synthetic log source -->
+  <!-- SOC-LAB: controlled synthetic log source -->
   <localfile>
     <log_format>syslog</log_format>
     <location>/var/log/soc-lab/synthetic.log</location>
@@ -262,27 +317,286 @@ def agent(_: argparse.Namespace) -> int:
     return 0
 
 
-def generate(_: argparse.Namespace) -> int:
-    LAB_LOG_DIR.mkdir(parents=True, exist_ok=True)
+def discover_running_agent_log_dir() -> Path | None:
+    """Find the host directory mounted at /var/log/soc-lab by an existing MVP 0.1/0.2 agent."""
+    for cid in docker_project_containers(AGENT_PROJECT):
+        cp = run_capture(["docker", "inspect", "-f", "{{json .Mounts}}", cid], check=False)
+        if cp.returncode != 0 or not cp.stdout.strip():
+            continue
+        try:
+            mounts = json.loads(cp.stdout.strip())
+        except json.JSONDecodeError:
+            continue
+        for m in mounts:
+            if m.get("Destination") == "/var/log/soc-lab" and m.get("Type") == "bind":
+                src = m.get("Source")
+                if src:
+                    candidate = Path(src)
+                    if candidate.exists():
+                        return candidate
+    return None
+
+
+def append_synthetic_event(username: str = "soclab", srcip: str = "203.0.113.10") -> tuple[Path, str]:
+    log_dir = discover_running_agent_log_dir() or LAB_LOG_DIR
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / "synthetic.log"
     now = dt.datetime.now().astimezone()
     stamp = now.strftime("%b %d %H:%M:%S")
-    line = f"{stamp} soclab sshd[4242]: Failed password for invalid user soclab from 203.0.113.10 port 4242 ssh2"
-    with SYNTHETIC_LOG.open("a", encoding="utf-8", newline="\n") as fh:
+    line = f"{stamp} soclab sshd[4242]: Failed password for invalid user {username} from {srcip} port 4242 ssh2"
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line + "\n")
+    return path, line
+
+
+def generate(_: argparse.Namespace) -> int:
+    path, line = append_synthetic_event()
     print("Synthetic event appended:")
     print(line)
-    print(f"File: {SYNTHETIC_LOG}")
+    print(f"File: {path}")
+    if path.parent != LAB_LOG_DIR:
+        print("[INFO] Reused the log directory mounted by the already-running MVP 0.1 agent.")
     print("Search Wazuh for 203.0.113.10 or 'invalid user soclab'.")
     return 0
 
 
-def status(_: argparse.Namespace) -> int:
-    if SINGLE.exists():
-        run(["docker", "compose", "-p", WAZUH_PROJECT, "ps"], cwd=SINGLE, check=False)
+def discover_wazuh_logs_volume() -> str:
+    cp = run_capture(
+        [
+            "docker",
+            "volume",
+            "ls",
+            "--filter",
+            f"label=com.docker.compose.project={WAZUH_PROJECT}",
+            "--format",
+            "{{.Name}}",
+        ],
+        check=False,
+    )
+    names = [x.strip() for x in cp.stdout.splitlines() if x.strip()]
+    preferred = [n for n in names if n.endswith("_wazuh_logs")]
+    candidates = preferred or [n for n in names if "wazuh_logs" in n]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise SystemExit(
+            f"Could not discover the Wazuh logs Docker volume for project {WAZUH_PROJECT!r}. "
+            "Confirm MVP 0.1 Wazuh is running with `python soclab.py status`."
+        )
+    raise SystemExit(f"Multiple possible Wazuh log volumes found: {candidates}")
+
+
+def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
+    PLATFORM_RUNTIME_ENV.write_text(
+        "\n".join(
+            [
+                "# Auto-generated by soclab.py; safe to regenerate.",
+                f"WAZUH_LOGS_VOLUME={wazuh_logs_volume}",
+                f"KAFKA_IMAGE={KAFKA_IMAGE}",
+                f"KAFKA_PYTHON_VERSION={KAFKA_PYTHON_VERSION}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def platform_compose_base() -> list[str]:
+    return ["docker", "compose", "--env-file", str(PLATFORM_RUNTIME_ENV), "-p", PLATFORM_PROJECT]
+
+
+def wait_container_healthy(name: str, timeout: int = 120) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        cp = run_capture(["docker", "inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", name], check=False)
+        status = cp.stdout.strip()
+        if status in {"healthy", "running"}:
+            return True
+        if status in {"unhealthy", "exited", "dead"}:
+            return False
+        time.sleep(3)
+    return False
+
+
+def create_topic(topic: str, retention_ms: int) -> None:
+    run(
+        [
+            "docker",
+            "exec",
+            KAFKA_CONTAINER,
+            "/opt/kafka/bin/kafka-topics.sh",
+            "--bootstrap-server",
+            "localhost:9092",
+            "--create",
+            "--if-not-exists",
+            "--topic",
+            topic,
+            "--partitions",
+            "1",
+            "--replication-factor",
+            "1",
+            "--config",
+            f"retention.ms={retention_ms}",
+        ]
+    )
+
+
+def kafka_up(_: argparse.Namespace) -> int:
+    if not docker_compose_ok():
+        raise SystemExit("Docker Compose is required.")
+    volume = discover_wazuh_logs_volume()
+    print(f"[OK] Discovered Wazuh alert volume: {volume}")
+    write_platform_runtime_env(volume)
+
+    cmd = platform_compose_base() + ["up", "-d", "--build"]
+    run(cmd, cwd=PLATFORM)
+
+    print("Waiting for Kafka health...")
+    if not wait_container_healthy(KAFKA_CONTAINER, timeout=150):
+        print("[ERROR] Kafka did not become healthy. Inspect `python soclab.py kafka-logs kafka`.")
+        return 1
+
+    create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
+    create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    print(f"[OK] Kafka ready: localhost:9092 ({KAFKA_IMAGE})")
+    print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
+    print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
+    print("Bridge starts at the current end of Wazuh alerts.json on first execution, avoiding historical flood.")
+    print("Next: `python soclab.py kafka-test`")
+    return 0
+
+
+def kafka_topics(_: argparse.Namespace) -> int:
+    run(
+        [
+            "docker",
+            "exec",
+            KAFKA_CONTAINER,
+            "/opt/kafka/bin/kafka-topics.sh",
+            "--bootstrap-server",
+            "localhost:9092",
+            "--describe",
+        ],
+        check=False,
+    )
+    for topic in (RAW_TOPIC, DLQ_TOPIC):
+        run(
+            [
+                "docker",
+                "exec",
+                KAFKA_CONTAINER,
+                "/opt/kafka/bin/kafka-configs.sh",
+                "--bootstrap-server",
+                "localhost:9092",
+                "--entity-type",
+                "topics",
+                "--entity-name",
+                topic,
+                "--describe",
+            ],
+            check=False,
+        )
+    return 0
+
+
+def consume_topic_output(topic: str, timeout_ms: int = 3000, max_messages: int = 500) -> str:
+    cp = run_capture(
+        [
+            "docker",
+            "exec",
+            KAFKA_CONTAINER,
+            "/opt/kafka/bin/kafka-console-consumer.sh",
+            "--bootstrap-server",
+            "localhost:9092",
+            "--topic",
+            topic,
+            "--from-beginning",
+            "--timeout-ms",
+            str(timeout_ms),
+            "--max-messages",
+            str(max_messages),
+        ],
+        check=False,
+    )
+    return cp.stdout
+
+
+def kafka_peek(args: argparse.Namespace) -> int:
+    output = consume_topic_output(args.topic, timeout_ms=args.timeout_ms, max_messages=args.max_messages)
+    lines = [x for x in output.splitlines() if x.strip() and not x.startswith("[202")]
+    if not lines:
+        print(f"No messages read from {args.topic} within timeout.")
+        return 1
+    for line in lines[-args.tail :]:
+        try:
+            obj = json.loads(line)
+            print(json.dumps(obj, indent=2, ensure_ascii=False))
+        except json.JSONDecodeError:
+            print(line)
+    return 0
+
+
+def kafka_test(_: argparse.Namespace) -> int:
+    if not docker_project_containers(PLATFORM_PROJECT):
+        raise SystemExit("Platform stack is not running. Run `python soclab.py kafka-up` first.")
+    marker = f"soclabtest-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker)
+    print("Generated unique end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> bridge -> Kafka...")
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        output = consume_topic_output(RAW_TOPIC, timeout_ms=2500, max_messages=1000)
+        for raw in output.splitlines():
+            raw = raw.strip()
+            if not raw.startswith("{") or marker not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            print("\n[OK] End-to-end event found in Kafka.")
+            print(f"trace_id: {obj.get('trace_id')}")
+            print(f"wazuh event_id: {obj.get('event_id')}")
+            print(f"rule: {(obj.get('rule') or {}).get('id')} / {(obj.get('rule') or {}).get('description')}")
+            print(f"agent: {(obj.get('agent') or {}).get('id')} / {(obj.get('agent') or {}).get('name')}")
+            print(f"topic: {RAW_TOPIC}")
+            return 0
+        time.sleep(2)
+
+    print("[FAIL] Unique event was not observed in Kafka within 60 seconds.")
+    print("Inspect:")
+    print("  python soclab.py bridge-logs")
+    print("  python soclab.py kafka-peek --tail 5")
+    print("  Wazuh dashboard search for the generated marker")
+    return 2
+
+
+def bridge_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), BRIDGE_CONTAINER], check=False)
+    return 0
+
+
+def kafka_logs(args: argparse.Namespace) -> int:
+    target = BRIDGE_CONTAINER if args.service == "bridge" else KAFKA_CONTAINER
+    run(["docker", "logs", "--tail", str(args.tail), target], check=False)
+    return 0
+
+
+def kafka_down(_: argparse.Namespace) -> int:
+    if PLATFORM_RUNTIME_ENV.exists():
+        run(platform_compose_base() + ["down"], cwd=PLATFORM, check=False)
     else:
-        print("Wazuh central stack not bootstrapped.")
-    if AGENT.exists():
-        run(["docker", "compose", "-p", AGENT_PROJECT, "ps"], cwd=AGENT, check=False)
+        print("Platform runtime env not found; nothing managed from this folder.")
+    return 0
+
+
+def status(_: argparse.Namespace) -> int:
+    print_project_status(WAZUH_PROJECT, "Wazuh central")
+    print_project_status(AGENT_PROJECT, "Wazuh lab agent")
+    print_project_status(PLATFORM_PROJECT, "Kafka + ingest bridge")
     return 0
 
 
@@ -297,16 +611,24 @@ def logs(args: argparse.Namespace) -> int:
 
 
 def down(_: argparse.Namespace) -> int:
+    kafka_down(argparse.Namespace())
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down"], cwd=AGENT, check=False)
+    else:
+        print("[INFO] Local vendor/agent tree absent; an older running agent was left untouched.")
     if SINGLE.exists():
         run(["docker", "compose", "-p", WAZUH_PROJECT, "down"], cwd=SINGLE, check=False)
+    else:
+        print("[INFO] Local vendor/Wazuh tree absent; an older running Wazuh stack was left untouched.")
     return 0
 
 
 def reset(args: argparse.Namespace) -> int:
     if not args.yes:
-        raise SystemExit("Reset deletes Docker volumes and the vendor checkout. Re-run with --yes if that is intended.")
+        raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
+    if PLATFORM_RUNTIME_ENV.exists():
+        run(platform_compose_base() + ["down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
     if SINGLE.exists():
@@ -315,12 +637,27 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] MVP 0.1 runtime state reset.")
+    print("[OK] Local MVP 0.2 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
+def test_bridge(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "ingest_bridge"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/ingest_bridge/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+    )
+    return cp.returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.1")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -328,15 +665,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("up", help="Generate certificates if needed and start Wazuh single-node").set_defaults(func=up)
     sub.add_parser("agent", help="Patch/start the Wazuh lab agent").set_defaults(func=agent)
     sub.add_parser("generate", help="Append a controlled synthetic SSH failure log").set_defaults(func=generate)
-    sub.add_parser("status", help="Show Wazuh and agent container status").set_defaults(func=status)
+    sub.add_parser("status", help="Show Wazuh, agent and platform container status").set_defaults(func=status)
 
     lp = sub.add_parser("logs", help="Show central Wazuh compose logs")
     lp.add_argument("service", nargs="?", help="Optional compose service name")
     lp.add_argument("--tail", type=int, default=100)
     lp.set_defaults(func=logs)
 
-    sub.add_parser("down", help="Stop containers without deleting volumes").set_defaults(func=down)
-    rp = sub.add_parser("reset", help="Delete runtime volumes and vendor checkout")
+    sub.add_parser("kafka-up", help="Discover Wazuh alerts volume and start Kafka + bridge").set_defaults(func=kafka_up)
+    sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
+
+    kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
+    kp.add_argument("--topic", default=RAW_TOPIC)
+    kp.add_argument("--tail", type=int, default=5)
+    kp.add_argument("--max-messages", type=int, default=500)
+    kp.add_argument("--timeout-ms", type=int, default=4000)
+    kp.set_defaults(func=kafka_peek)
+
+    bl = sub.add_parser("bridge-logs", help="Show Wazuh-to-Kafka bridge logs")
+    bl.add_argument("--tail", type=int, default=100)
+    bl.set_defaults(func=bridge_logs)
+
+    kl = sub.add_parser("kafka-logs", help="Show Kafka or bridge container logs")
+    kl.add_argument("service", nargs="?", choices=["kafka", "bridge"], default="kafka")
+    kl.add_argument("--tail", type=int, default=100)
+    kl.set_defaults(func=kafka_logs)
+
+    sub.add_parser("kafka-test", help="Generate a unique Wazuh event and prove it reaches Kafka").set_defaults(func=kafka_test)
+    sub.add_parser("kafka-down", help="Stop Kafka + bridge while preserving their volumes").set_defaults(func=kafka_down)
+    sub.add_parser("test-bridge", help="Run local envelope unit tests").set_defaults(func=test_bridge)
+    sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
+
+    rp = sub.add_parser("reset", help="Delete locally managed runtime volumes and vendor checkout")
     rp.add_argument("--yes", action="store_true")
     rp.set_defaults(func=reset)
     return p
