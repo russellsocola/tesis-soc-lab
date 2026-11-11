@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.8.0.
+"""SOC Lab incremental bootstrap CLI — MVP 0.9.0.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
@@ -9,6 +9,7 @@ MVP 0.5.0: Mini-Batch K-Means engineering clustering signal.
 MVP 0.6.0: explainable hybrid priority engine (Wazuh + RF + MBK + context).
 MVP 0.7.0: localhost SOC Analyst Console + auditable Human-in-the-Loop workflow.
 MVP 0.8.0: human-approved SOAR requests + safe lab execution + optional Shuffle webhook.
+MVP 0.9.0: experimental timing instrumentation + conservative historical-dataset curation.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -16,10 +17,12 @@ envelopes, while PostgreSQL stores operational state for the prototype.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
@@ -817,7 +820,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start cumulative MVP 0.8 without recreating Wazuh/agent or deleting data."""
+    """Start cumulative MVP 0.9 without recreating Wazuh/agent or deleting data."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -854,6 +857,7 @@ def platform_up(_: argparse.Namespace) -> int:
         ("004_priority_schema.sql", "priority-engine"),
         ("005_hitl_schema.sql", "Human-in-the-Loop"),
         ("006_soar_schema.sql", "SOAR response"),
+        ("007_experiment_schema.sql", "experimental metrics"),
     ]
     for filename, label in migrations:
         if apply_postgres_migration(PLATFORM / "postgres" / filename) != 0:
@@ -921,7 +925,8 @@ def platform_up(_: argparse.Namespace) -> int:
         print(f"[INFO] Shuffle webhook mode enabled: {'configured' if SHUFFLE_WEBHOOK_URL else 'MISSING URL'}")
     else:
         print("[INFO] Shuffle is optional in this mode; use `python soclab.py shuffle-init` + `shuffle-up` when ready.")
-    print("Next: `python soclab.py soar-test`, then inspect the console with `python soclab.py console-open`")
+    print("[OK] Experimental metrics schema is available")
+    print("Next: `python soclab.py experiment-run --events 5`, then `python soclab.py experiment-summary`")
     return 0
 
 
@@ -1845,7 +1850,7 @@ def soar_test(_: argparse.Namespace) -> int:
     print(f"ttl_seconds: {action.get('ttl_seconds')}")
     print(f"soar_policy_version: {action.get('soar_policy_version')}")
 
-    deadline = time.time() + (70 if mode == "LAB_SIMULATOR" else 40)
+    deadline = time.time() + (70 if mode == "LAB_SIMULATOR" else 90)
     matched_request = None
     matched_control = None
     matched_execution = None
@@ -1865,7 +1870,7 @@ def soar_test(_: argparse.Namespace) -> int:
             status = str(matched_request.get("request_status"))
             if mode == "LAB_SIMULATOR" and status == "SUCCEEDED" and matched_control and matched_control.get("active") is True:
                 break
-            if mode == "SHUFFLE_WEBHOOK" and status in {"DISPATCHED", "SUCCEEDED"}:
+            if mode == "SHUFFLE_WEBHOOK" and status == "SUCCEEDED":
                 break
             if status == "FAILED":
                 break
@@ -1894,16 +1899,14 @@ def soar_test(_: argparse.Namespace) -> int:
         print("[OK] Same trace links priority_result -> analyst approval -> response_request -> simulated execution.")
         print("[INFO] This proves orchestration and audit behavior only; it is not a real containment action.")
     else:
-        if status not in {"DISPATCHED", "SUCCEEDED"}:
-            print(f"[FAIL] Shuffle webhook request was not dispatched. status={status}")
+        if status != "SUCCEEDED":
+            print(f"[FAIL] Shuffle callback did not complete within the test window. status={status}")
+            print("[INFO] The request may still complete asynchronously in Shuffle; inspect `python soclab.py soar-peek`.")
             return 2
         print("\n[OK] Human-approved response was dispatched to the configured Shuffle webhook.")
         print(f"request_status: {status}")
         print(f"external_execution_id: {matched_request.get('external_execution_id')}")
-        if status == "DISPATCHED":
-            print("[INFO] Workflow completion requires Shuffle to POST the provided callback payload.")
-        else:
-            print("[OK] Shuffle callback completed the response request.")
+        print("[OK] Shuffle callback completed the response request.")
     return 0
 
 
@@ -1957,7 +1960,7 @@ def shuffle_init(_: argparse.Namespace) -> int:
         "SHUFFLE_DEFAULT_USERNAME=admin",
         f"SHUFFLE_DEFAULT_PASSWORD={admin_password}",
         f"SHUFFLE_DEFAULT_APIKEY={api_key}",
-        "OUTER_HOSTNAME=shuffle-backend",
+        "OUTER_HOSTNAME=host.docker.internal",
         "BACKEND_HOSTNAME=shuffle-backend",
         "HTTP_PROXY=",
         "HTTPS_PROXY=",
@@ -2236,7 +2239,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.8 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.9 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -2255,8 +2258,195 @@ def test_bridge(_: argparse.Namespace) -> int:
     return cp.returncode
 
 
+
+def _sql_text(value: object) -> str:
+    if value is None:
+        return "NULL"
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def metrics_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    limit = max(1, min(int(args.limit), 200))
+    sql = f"""
+    SELECT trace_id, priority_level, COALESCE(request_status,''),
+           COALESCE(mttd_lab_ms::text,''), COALESCE(analyst_decision_ms::text,''),
+           COALESCE(mttr_lab_ms::text,''), COALESCE(event_to_response_ms::text,''),
+           COALESCE(rf_inference_latency_ms::text,''), COALESCE(mbk_inference_latency_ms::text,''),
+           COALESCE(priority_calculation_latency_ms::text,'')
+      FROM v_trace_metrics
+     WHERE priority_result_id IS NOT NULL
+     ORDER BY prioritized_at DESC
+     LIMIT {limit};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("trace_id|priority|response_status|mttd_lab_ms|analyst_decision_ms|mttr_lab_ms|e2e_ms|rf_infer_ms|mbk_infer_ms|priority_calc_ms")
+    print(cp.stdout.strip() or "(no instrumented traces yet)")
+    return 0
+
+
+def _latest_experiment_run_id() -> str:
+    return db_scalar("SELECT run_id::text FROM experiment_runs ORDER BY started_at DESC LIMIT 1;").strip()
+
+
+def experiment_summary(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    run_id = str(getattr(args, "run_id", "") or "").strip() or _latest_experiment_run_id()
+    if not run_id:
+        print("No experiment runs exist yet. Run `python soclab.py experiment-run --events 5`.")
+        return 1
+    sql = f"""
+    WITH x AS (
+      SELECT * FROM v_experiment_metrics WHERE run_id={_sql_text(run_id)}::uuid
+    )
+    SELECT
+      COUNT(*)::text,
+      COUNT(*) FILTER (WHERE experiment_outcome='SUCCEEDED')::text,
+      COUNT(*) FILTER (WHERE experiment_outcome<>'SUCCEEDED')::text,
+      COALESCE(ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY mttd_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY mttd_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.99) WITHIN GROUP (ORDER BY mttd_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY mttr_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY mttr_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.99) WITHIN GROUP (ORDER BY mttr_lab_ms))::numeric,3)::text,''),
+      COALESCE(ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY event_to_response_ms))::numeric,3)::text,''),
+      COALESCE(ROUND(AVG(rf_inference_latency_ms)::numeric,3)::text,''),
+      COALESCE(ROUND(AVG(mbk_inference_latency_ms)::numeric,3)::text,''),
+      COALESCE(ROUND(AVG(priority_calculation_latency_ms)::numeric,3)::text,'')
+    FROM x;
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0 or not cp.stdout.strip():
+        print(cp.stdout)
+        return cp.returncode or 1
+    vals = cp.stdout.strip().split("|")
+    keys = ["events", "succeeded", "failed", "mttd_p50_ms", "mttd_p95_ms", "mttd_p99_ms",
+            "mttr_p50_ms", "mttr_p95_ms", "mttr_p99_ms", "e2e_p95_ms",
+            "rf_inference_avg_ms", "mbk_inference_avg_ms", "priority_calc_avg_ms"]
+    data = dict(zip(keys, vals))
+    run_meta = db_exec(f"SELECT run_label, scenario, measurement_scope, COALESCE(execution_mode,''), started_at AT TIME ZONE 'UTC', completed_at AT TIME ZONE 'UTC' FROM experiment_runs WHERE run_id={_sql_text(run_id)}::uuid;", check=False).stdout.strip().split("|")
+    print(f"Experiment run: {run_id}")
+    if len(run_meta) >= 6:
+        print(f"label: {run_meta[0]}")
+        print(f"scenario: {run_meta[1]}")
+        print(f"measurement_scope: {run_meta[2]}")
+        print(f"execution_mode: {run_meta[3]}")
+        print(f"started_at_utc: {run_meta[4]}")
+        print(f"completed_at_utc: {run_meta[5]}")
+    print("\n--- Experimental timing summary ---")
+    for key in keys:
+        print(f"{key}: {data.get(key,'')}")
+    print("\n[CAUTION] MTTD_lab = event observed -> prioritized alert.")
+    print("[CAUTION] MTTR_lab = prioritized alert -> response completion under the laboratory scenario.")
+    print("[CAUTION] Automated REQUEST_RESPONSE smoke tests do NOT measure real human analyst decision time.")
+    return 0
+
+
+def experiment_run(args: argparse.Namespace) -> int:
+    problems = preflight_soar_pipeline()
+    if problems:
+        print("[FAIL] Experiment preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 2
+    events = max(1, min(int(args.events), 100))
+    interval = max(0.0, min(float(args.interval), 30.0))
+    run_id = str(uuid.uuid4())
+    run_label = str(args.label or f"exp-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    mode = str(soar_request_json("/api/health", timeout=5).get("execution_mode") or "UNKNOWN")
+    meta = {"cli_version": "0.9.0", "automated_hitl_contract": True, "scientific_model_validation": False}
+    db_exec(f"INSERT INTO experiment_runs(run_id,run_label,execution_mode,requested_events,metadata) VALUES ({_sql_text(run_id)}::uuid,{_sql_text(run_label)},{_sql_text(mode)},{events},{_sql_text(json.dumps(meta))}::jsonb);", check=False)
+    succeeded = 0
+    failed = 0
+    print(f"Experiment run_id: {run_id}")
+    print(f"events: {events}; execution_mode: {mode}; interval_s: {interval}")
+    for i in range(1, events + 1):
+        print(f"\n===== experiment event {i}/{events} =====")
+        cp = subprocess.run([sys.executable, str(ROOT / "soclab.py"), "soar-test"], cwd=str(ROOT), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(cp.stdout.rstrip())
+        m = re.search(r"^trace_id:\s*([0-9a-fA-F-]{36})\s*$", cp.stdout, flags=re.MULTILINE)
+        trace_id = m.group(1) if m else None
+        outcome = "SUCCEEDED" if cp.returncode == 0 else "FAILED"
+        error = "" if cp.returncode == 0 else cp.stdout[-1200:]
+        if outcome == "SUCCEEDED":
+            succeeded += 1
+        else:
+            failed += 1
+        trace_sql = f"{_sql_text(trace_id)}::uuid" if trace_id else "NULL"
+        db_exec(f"INSERT INTO experiment_members(run_id,ordinal,trace_id,outcome,error_text) VALUES ({_sql_text(run_id)}::uuid,{i},{trace_sql},{_sql_text(outcome)},{_sql_text(error)}) ON CONFLICT (run_id,ordinal) DO UPDATE SET trace_id=EXCLUDED.trace_id,outcome=EXCLUDED.outcome,error_text=EXCLUDED.error_text,recorded_at=NOW();", check=False)
+        if interval and i < events:
+            time.sleep(interval)
+    db_exec(f"UPDATE experiment_runs SET completed_events={succeeded}, failed_events={failed}, completed_at=NOW() WHERE run_id={_sql_text(run_id)}::uuid;", check=False)
+    print(f"\n[OK] Experiment completed. succeeded={succeeded} failed={failed} run_id={run_id}")
+    return experiment_summary(argparse.Namespace(run_id=run_id))
+
+
+def metrics_export(args: argparse.Namespace) -> int:
+    run_id = str(getattr(args, "run_id", "") or "").strip() or _latest_experiment_run_id()
+    if not run_id:
+        print("No experiment run to export.")
+        return 1
+    out = Path(args.out).resolve()
+    sql = f"""
+    SELECT ordinal, experiment_outcome, COALESCE(trace_id::text,''), COALESCE(wazuh_event_id,''),
+           COALESCE(priority_level,''), COALESCE(request_status,''), COALESCE(executor_mode,''),
+           COALESCE(mttd_lab_ms::text,''), COALESCE(analyst_decision_ms::text,''),
+           COALESCE(soar_dispatch_ms::text,''), COALESCE(soar_completion_ms::text,''),
+           COALESCE(mttr_lab_ms::text,''), COALESCE(event_to_response_ms::text,''),
+           COALESCE(rf_inference_latency_ms::text,''), COALESCE(mbk_inference_latency_ms::text,''),
+           COALESCE(priority_calculation_latency_ms::text,'')
+      FROM v_experiment_metrics WHERE run_id={_sql_text(run_id)}::uuid ORDER BY ordinal;
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    headers = ["ordinal","experiment_outcome","trace_id","wazuh_event_id","priority_level","request_status","executor_mode",
+               "mttd_lab_ms","analyst_decision_ms","soar_dispatch_ms","soar_completion_ms","mttr_lab_ms","event_to_response_ms",
+               "rf_inference_latency_ms","mbk_inference_latency_ms","priority_calculation_latency_ms"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(headers)
+        for line in cp.stdout.splitlines():
+            if line.strip():
+                w.writerow(line.split("|"))
+    print(f"[OK] Exported experiment metrics: {out}")
+    return 0
+
+
+def dataset_curate_cmd(args: argparse.Namespace) -> int:
+    tool = ROOT / "tools" / "dataset_curator.py"
+    output_dir = Path(args.output_dir).resolve()
+    cmd = [sys.executable, str(tool), "--excel", str(Path(args.excel).resolve()), "--csv", str(Path(args.csv).resolve()), "--output-dir", str(output_dir)]
+    if args.as_of:
+        cmd += ["--as-of", args.as_of]
+    return subprocess.run(cmd, cwd=str(ROOT), text=True).returncode
+
+
+def dataset_metadata(args: argparse.Namespace) -> int:
+    path = Path(args.path).resolve()
+    if not path.exists():
+        print(f"Metadata file not found: {path}")
+        return 1
+    print(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def test_research(_: argparse.Namespace) -> int:
+    print("\n$ python -m unittest discover -s tools/tests -v")
+    cp = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tools" / "tests"), "-v"], cwd=str(ROOT), text=True)
+    return cp.returncode
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.8.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.9.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -2273,7 +2463,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.8: analytics + HITL + human-approved SOAR gateway").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.9: analytics + HITL + SOAR + experimental metrics schema").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -2363,6 +2553,37 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-console", help="Run local Human-in-the-Loop workflow regression tests").set_defaults(func=test_console)
     sub.add_parser("test-soar", help="Run local SOAR request/policy regression tests").set_defaults(func=test_soar)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
+    sub.add_parser("metrics-peek", help="Show recent per-trace laboratory timing metrics").set_defaults(func=metrics_peek)
+    mp = sub.choices["metrics-peek"]
+    mp.add_argument("--limit", type=int, default=20)
+
+    er = sub.add_parser("experiment-run", help="Run repeated end-to-end SOAR laboratory scenarios and persist timing membership")
+    er.add_argument("--events", type=int, default=5)
+    er.add_argument("--interval", type=float, default=0.5)
+    er.add_argument("--label", default="")
+    er.set_defaults(func=experiment_run)
+
+    es = sub.add_parser("experiment-summary", help="Calculate p50/p95/p99 for the latest or selected experiment run")
+    es.add_argument("--run-id", default="")
+    es.set_defaults(func=experiment_summary)
+
+    me = sub.add_parser("metrics-export", help="Export the latest or selected experiment run to CSV")
+    me.add_argument("--run-id", default="")
+    me.add_argument("--out", default="data/research/generated/experiment_metrics.csv")
+    me.set_defaults(func=metrics_export)
+
+    dc = sub.add_parser("dataset-curate", help="Curate historical IoC XLSX/CSV into candidate, quarantine and conflict sets")
+    dc.add_argument("--excel", required=True)
+    dc.add_argument("--csv", required=True)
+    dc.add_argument("--output-dir", default="data/research/generated")
+    dc.add_argument("--as-of", default="")
+    dc.set_defaults(func=dataset_curate_cmd)
+
+    dm = sub.add_parser("dataset-metadata", help="Print research dataset curation metadata JSON")
+    dm.add_argument("--path", default="data/research/generated/dataset_metadata_v1.json")
+    dm.set_defaults(func=dataset_metadata)
+
+    sub.add_parser("test-research", help="Run dataset-curation regression tests").set_defaults(func=test_research)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 
     rp = sub.add_parser("reset", help="Delete locally managed runtime volumes and vendor checkout")

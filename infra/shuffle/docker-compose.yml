@@ -65,52 +65,30 @@ services:
     hostname: shuffle-orborus
     restart: unless-stopped
     env_file: .env.runtime
-
     environment:
       ENVIRONMENT_NAME: Shuffle
       ORG_ID: Shuffle
-
-      # Backend accesible también por workers creados dinámicamente
+      # Docker Desktop single-host mode: dynamically created workers must reach the host-published backend.
       BASE_URL: http://host.docker.internal:5001
       OUTER_HOSTNAME: host.docker.internal
-      
       DOCKER_API_VERSION: "1.44"
-
       SHUFFLE_APP_SDK_TIMEOUT: "300"
       SHUFFLE_STATS_DISABLED: "true"
       SHUFFLE_LOGS_DISABLED: "true"
-
-      # IMPORTANTE:
-      # NO definir SHUFFLE_SWARM_CONFIG en este laboratorio.
-      # Queremos Docker normal, no Docker Swarm.
-
-      # Nombre real del contenedor en nuestro proyecto
+      # Deliberately DO NOT define SHUFFLE_SWARM_CONFIG: this lab uses normal Docker workers, not Swarm.
       ORBORUS_CONTAINER_NAME: soclab-shuffle-orborus
-
-      # Mantener baja la concurrencia para el laboratorio
       SHUFFLE_ORBORUS_EXECUTION_CONCURRENCY: "1"
-
-      # Una vez estabilizado, limpia workers/apps temporales
       CLEANUP: "true"
-
-      # No enviar tráfico interno por proxies
       SHUFFLE_INTERNAL_HTTP_PROXY: noproxy
       SHUFFLE_INTERNAL_HTTPS_PROXY: noproxy
       SHUFFLE_INTERNAL_NO_PROXY: host.docker.internal,shuffle-backend,shuffle-opensearch
-
       SHUFFLE_WORKER_IMAGE: ghcr.io/shuffle/shuffle-worker:${SHUFFLE_VERSION:-2.2.1}
-
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-
-    depends_on:
-      - backend
-
+    depends_on: [backend]
     security_opt:
       - seccomp:unconfined
-
-    networks:
-      - shuffle
+    networks: [shuffle]
 
 volumes:
   shuffle_database:

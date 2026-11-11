@@ -1,4 +1,4 @@
-# Shuffle SOAR opcional — MVP 0.8
+# Shuffle SOAR opcional — MVP 0.9
 
 El stack principal de SOC Lab **no arranca Shuffle automáticamente**. Shuffle on-prem incluye frontend, backend, Orborus y OpenSearch y requiere recursos adicionales. Este directorio permite levantarlo de forma separada y conectarlo al `soclab-soar-gateway` mediante un Webhook.
 
@@ -35,7 +35,7 @@ Para Docker Desktop, si Shuffle publica el webhook en `localhost:5001`, el gatew
 
 ## Alcance
 
-- El modo por defecto del MVP 0.8 es `LAB_SIMULATOR`.
+- El modo por defecto del MVP 0.9 es `LAB_SIMULATOR`.
 - El stack Shuffle es opcional y no es requisito para validar primero el circuito HITL→SOAR.
 - No uses un workflow que aplique bloqueo permanente, borrado o aislamiento real durante las pruebas de tesis.
 - La integración `SHUFFLE_WEBHOOK` demuestra despacho y callback; la seguridad de producción (TLS, RBAC, secretos, segregación de red y hardening) queda fuera del sandbox.

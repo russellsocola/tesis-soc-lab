@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 — Experimental instrumentation and research dataset gate
+
+- Adds PostgreSQL migration `007_experiment_schema.sql` with experiment runs, members and trace timing views.
+- Adds `metrics-peek`, `experiment-run`, `experiment-summary` and `metrics-export`.
+- `soar-test` now waits for Shuffle callback completion in `SHUFFLE_WEBHOOK` mode, making E2E experiments final-state aware.
+- Adds conservative stdlib-only historical dataset curator with candidate/quarantine/conflict/scientific-ready outputs.
+- Current supplied historical datasets are explicitly blocked from scientific training until temporal revalidation/provenance is available.
+- Includes the 2026-11-08 dataset audit workbook and generated curation outputs.
+- Incorporates the Shuffle Docker Desktop fixes validated during MVP 0.8: OpenSearch 1 GB heap, normal Docker workers, host-reachable backend, Orborus container identity and low concurrency.
+
 ## 0.8.0 — Human-approved SOAR + Shuffle adapter
 
 - Agrega `soclab-soar-gateway` con modo default `LAB_SIMULATOR`.

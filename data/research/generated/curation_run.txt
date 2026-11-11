@@ -1,0 +1,53 @@
+{
+  "schema_version": "research-dataset-0.9.0",
+  "generated_at_utc": "2026-11-08T20:45:47.482499+00:00",
+  "as_of_date": "2026-11-08",
+  "source_files": {
+    "registroTotalIps.xlsx": {
+      "sha256": "056c8889288826065007a2a00fb8688581e4955cfc305b39bdddedaf17173722",
+      "rows": 55577,
+      "invalid_ip_rows": 0
+    },
+    "completo.csv": {
+      "sha256": "d189fca5d5af84b911b5bb010ed8046e2dd904f11a89216e428f052cb082e98f",
+      "rows": 46458,
+      "invalid_ip_rows": 0
+    }
+  },
+  "unique_ips": 101130,
+  "overlap_ips": 905,
+  "discordant_or_unresolved_overlap": 54,
+  "outputs": {
+    "dataset_candidate_v1.csv": 53900,
+    "dataset_quarantine_v1.csv": 47230,
+    "dataset_conflicts_v1.csv": 54,
+    "dataset_scientific_ready_v1.csv": 0
+  },
+  "label_counts": {
+    "BENIGN": 50557,
+    "REVIEW": 46337,
+    "MALICIOUS": 4236
+  },
+  "quarantine_reason_counts": {
+    "CSV_POSITIVE_ONLY_REQUIRES_REVALIDATION": 45553,
+    "EXCEL_REVIEW_LABEL": 772,
+    "STALE_POSITIVE_REQUIRES_REVALIDATION": 851,
+    "CONFLICT_OR_REVIEW": 12,
+    "CONFLICT_EXCEL_BENIGN_VS_CSV_SCORE_100": 42
+  },
+  "scientific_training_allowed": false,
+  "scientific_blockers": [
+    "registroTotalIps.xlsx has no per-row observation/verification timestamp",
+    "completo.csv contains only AbuseIPDB score=100 candidates and no negative class",
+    "historical reputation may be stale and must be revalidated",
+    "abuse_confidence_score must not be used as a feature if it materially determines the label (target leakage risk)",
+    "cross-source conflicts require provenance-aware adjudication"
+  ],
+  "recommended_next_label_states": [
+    "BENIGN_VERIFIED",
+    "MALICIOUS_VERIFIED",
+    "REVIEW",
+    "STALE",
+    "CONFLICT"
+  ]
+}
