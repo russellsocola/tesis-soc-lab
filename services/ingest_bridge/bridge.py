@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from kafka import KafkaProducer
-from kafka.errors import KafkaError, NoBrokersAvailable
+from kafka.errors import KafkaError
 
 from envelope import build_envelope
 
@@ -43,8 +43,12 @@ def connect_producer() -> KafkaProducer:
             )
             LOG.info("connected_to_kafka bootstrap=%s", BOOTSTRAP)
             return producer
-        except NoBrokersAvailable:
-            LOG.warning("kafka_unavailable retry_in=%.1fs", delay)
+        except (KafkaError, OSError) as exc:
+            LOG.warning(
+                "kafka_unavailable error=%s retry_in=%.1fs",
+                exc.__class__.__name__,
+                delay,
+            )
             time.sleep(delay)
             delay = min(delay * 1.5, 15.0)
 

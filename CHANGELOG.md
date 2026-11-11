@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3 — kafka-python 3.x compatibility hotfix
+
+- Removed the obsolete `NoBrokersAvailable` import. `kafka-python` 3.x removed that exception; bootstrap failures now surface as `KafkaTimeoutError` / `KafkaError` subclasses.
+- Bridge startup retries now catch supported `KafkaError` and `OSError` exceptions.
+- `kafka-up` requires the ingest bridge to remain stable for 8 seconds before reporting success.
+- Pipeline preflight additionally detects a bridge that is currently restart-looping.
+- No Wazuh, Kafka data, topics, or volumes need to be deleted for this upgrade.
+
 ## 0.2.0 — 2026-11-02
 
 - Added Apache Kafka single-node KRaft stack pinned to 4.3.2.

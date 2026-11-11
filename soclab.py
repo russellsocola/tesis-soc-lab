@@ -2,7 +2,7 @@
 """SOC Lab incremental bootstrap CLI — MVP 0.2.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
-MVP 0.2: Wazuh alerts -> project-owned bridge -> Apache Kafka.
+MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
 MVP 0.2.2: Docker Desktop pause-state recovery for the platform stack.
 
 The helper intentionally keeps Wazuh as the L1 SIEM/correlation boundary. Kafka is
@@ -142,6 +142,32 @@ def container_state(name: str) -> str:
     return cp.stdout.strip() if cp.returncode == 0 else "missing"
 
 
+def container_restart_count(name: str) -> int:
+    cp = run_capture(["docker", "inspect", "-f", "{{.RestartCount}}", name], check=False)
+    if cp.returncode != 0:
+        return -1
+    try:
+        return int(cp.stdout.strip())
+    except ValueError:
+        return -1
+
+
+def wait_container_stable(name: str, seconds: int = 8) -> bool:
+    """Require a container to stay running without increasing RestartCount."""
+    if container_state(name) != "running":
+        return False
+    start_restarts = container_restart_count(name)
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        time.sleep(1)
+        if container_state(name) != "running":
+            return False
+        current = container_restart_count(name)
+        if start_restarts >= 0 and current != start_restarts:
+            return False
+    return True
+
+
 def project_paused_containers(project: str) -> list[str]:
     cp = run_capture(
         [
@@ -182,13 +208,17 @@ def preflight_pipeline() -> list[str]:
     state = container_state(BRIDGE_CONTAINER)
     if state != "running":
         problems.append(f"Ingest bridge state is {state!r}; expected 'running'.")
+    elif container_restart_count(BRIDGE_CONTAINER) > 0:
+        # A non-zero restart count is informational by itself; require current stability.
+        if not wait_container_stable(BRIDGE_CONTAINER, seconds=3):
+            problems.append("Ingest bridge is restarting or unstable.")
     kstate = container_state(KAFKA_CONTAINER)
     if kstate != "running":
         problems.append(f"Kafka state is {kstate!r}; expected 'running'.")
     return problems
 
 def doctor(_: argparse.Namespace) -> int:
-    print("SOC Lab doctor — MVP 0.2")
+    print("SOC Lab doctor — MVP 0.2.3")
     print(f"OS: {platform.platform()}")
     print(f"Python: {sys.version.split()[0]}")
     print(f"Pinned Wazuh: {VERSION}")
@@ -516,19 +546,17 @@ def kafka_up(_: argparse.Namespace) -> int:
     create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
 
-    print("Waiting for ingest bridge...")
-    deadline = time.time() + 30
+    print("Waiting for ingest bridge stability...")
+    deadline = time.time() + 45
     bridge_ok = False
     while time.time() < deadline:
-        if container_state(BRIDGE_CONTAINER) == "running":
-            time.sleep(2)
-            if container_state(BRIDGE_CONTAINER) == "running":
-                bridge_ok = True
-                break
+        if wait_container_stable(BRIDGE_CONTAINER, seconds=8):
+            bridge_ok = True
+            break
         time.sleep(2)
     if not bridge_ok:
-        print("[ERROR] Ingest bridge did not remain running. Recent logs:")
-        run(["docker", "logs", "--tail", "80", BRIDGE_CONTAINER], check=False)
+        print("[ERROR] Ingest bridge did not remain stable for 8 seconds. Recent logs:")
+        run(["docker", "logs", "--tail", "100", BRIDGE_CONTAINER], check=False)
         return 1
 
     print(f"[OK] Kafka ready: localhost:9092 ({KAFKA_IMAGE})")
@@ -697,7 +725,7 @@ def status(_: argparse.Namespace) -> int:
     if paused_wazuh:
         print("\n[WARN] Paused Wazuh containers detected. Run `python soclab.py resume` before end-to-end tests.")
     if paused_platform:
-        print(f"[WARN] Paused platform containers detected: {', '.join(paused_platform)}. `kafka-up` 0.2.2 will unpause them automatically, or run `python soclab.py resume`.")
+        print(f"[WARN] Paused platform containers detected: {', '.join(paused_platform)}. `kafka-up` 0.2.3 will unpause them automatically, or run `python soclab.py resume`.")
     if container_state(BRIDGE_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Ingest bridge is not stable. Run `python soclab.py bridge-logs`.")
     return 0

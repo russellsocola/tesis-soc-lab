@@ -4,6 +4,11 @@
 
 MVP 0.2 is cumulative: it keeps the Wazuh laboratory from MVP 0.1 and adds an internal Kafka event bus plus a project-owned read-only ingest bridge.
 
+## Hotfix 0.2.3
+
+`kafka-python` 3.x removed the legacy `NoBrokersAvailable` exception. MVP 0.2.3 updates the bridge to the supported error hierarchy and strengthens startup health checks so a restart loop is not reported as healthy. Existing Wazuh/Kafka volumes are reused.
+
+
 ## What is proven in this increment
 
 ```text
@@ -320,7 +325,7 @@ python soclab.py status
 `resume` only unpauses containers belonging to the `soclab-wazuh` and `soclab-agent` Compose projects; it does not recreate containers or delete data.
 
 
-## MVP 0.2.2 pause-state recovery
+## MVP 0.2.3 pause-state recovery
 
 Docker Desktop can leave Compose containers in the `Paused` state after a host or Docker Desktop pause. A paused Kafka container cannot be started by `docker compose up`; Docker returns `cannot start a paused container, try unpause instead`.
 
