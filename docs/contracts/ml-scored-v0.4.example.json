@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.4.0",
+  "result_id": "95a97ceb-c21d-5c86-8a1d-1a6170d2ff5a",
+  "trace_id": "010b19ba-540d-51fe-854c-4e6c79db210a",
+  "wazuh_event_id": "1793844921.14640",
+  "ioc_id": "481e8c5d-f217-5ea0-9c60-8d1d046be8f0",
+  "ioc_type": "ipv4",
+  "normalized_value": "203.0.113.10",
+  "prediction": {
+    "class": "malicious",
+    "malicious_probability": 0.8125,
+    "class_probabilities": {"benign": 0.1875, "malicious": 0.8125}
+  },
+  "model": {
+    "name": "soclab-random-forest",
+    "version": "rf-0.1.0-engineering-seed",
+    "algorithm": "RandomForestClassifier",
+    "validation_status": "NOT_FOR_RESEARCH_CLAIMS"
+  },
+  "features": {
+    "schema_version": "0.4.0",
+    "names": ["type_ipv4", "...", "rule_level", "observation_count"],
+    "values": {"type_ipv4": 1.0, "rule_level": 5.0, "observation_count": 1.0}
+  },
+  "inference_latency_ms": 1.23
+}

@@ -6,6 +6,7 @@ Este ZIP contiene código/configuración propia del proyecto y referencias a com
 - Apache Kafka utiliza la imagen oficial `apache/kafka` fijada en `infra/platform/pin.env`.
 - PostgreSQL utiliza la imagen oficial `postgres` fijada en `infra/platform/pin.env`.
 - El ingest bridge y normalizer usan `kafka-python` en la versión fijada.
-- El normalizer usa Psycopg 3 (`psycopg[binary]`) en la versión fijada.
+- El normalizer y el scorer usan Psycopg 3 (`psycopg[binary]`) en la versión fijada.
+- El scorer utiliza scikit-learn en la versión fijada en `infra/platform/pin.env` para el Random Forest de ingeniería.
 
 Revisar licencias/avisos upstream antes de redistribuir fuera del sandbox académico.

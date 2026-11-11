@@ -166,6 +166,8 @@ def persist_event_and_iocs(conn: psycopg.Connection, envelope: dict[str, Any], c
                         "source": "wazuh",
                         "agent_id": agent.get("id"),
                         "rule_id": rule.get("id"),
+                        "rule_level": rule.get("level"),
+                        "rule_description": rule.get("description"),
                         "extraction_method": c.extraction_method,
                     },
                 }

@@ -1,12 +1,25 @@
-# Platform stack — MVP 0.2
+# Platform stack — MVP 0.4
 
-This stack adds an internal Kafka event bus and a project-owned Wazuh alert exporter.
+Este Compose mantiene el bus Kafka y el bridge Wazuh ya validados, e incorpora persistencia y análisis ML.
 
-The exporter does **not** sit in front of Wazuh ingestion. It reads the already-correlated Wazuh alert stream (`/var/ossec/logs/alerts/alerts.json`) through the named Docker volume used by the pinned Wazuh stack and publishes a normalized envelope to Kafka.
+## Servicios
 
-Runtime discovery is handled by `python soclab.py kafka-up`; do not hand-edit `WAZUH_LOGS_VOLUME` unless discovery fails.
+- `soclab-kafka`
+- `soclab-ingest-bridge`
+- `soclab-postgres`
+- `soclab-normalizer`
+- `soclab-ml-scorer`
 
-Topics created by the CLI:
+## Topics
 
-- `soc.alerts.raw` — 72-hour sandbox retention.
-- `soc.dlq` — 7-day retention for records that could not be transformed/published.
+- `soc.alerts.raw` — 72 h.
+- `soc.ioc.normalized` — 7 días.
+- `soc.ml.scored` — 7 días.
+- `soc.dlq` — 7 días.
+
+## Perfiles Compose
+
+- `data`: PostgreSQL + normalizer.
+- `ml`: Random Forest scorer.
+
+Usar preferentemente `python soclab.py platform-up`; el CLI descubre el volumen Wazuh, crea topics, aplica migraciones SQL y comprueba estabilidad.

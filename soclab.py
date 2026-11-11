@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.3.
+"""SOC Lab incremental bootstrap CLI — MVP 0.4.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
-MVP 0.3.0: normalized IoCs -> PostgreSQL + Kafka.
+MVP 0.3.1: normalized IoCs -> PostgreSQL + Kafka.
+MVP 0.4.0: feature extraction + Random Forest engineering scoring.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -62,6 +63,7 @@ KAFKA_IMAGE = PLATFORM_PIN.get("KAFKA_IMAGE", "apache/kafka:4.3.2")
 KAFKA_PYTHON_VERSION = PLATFORM_PIN.get("KAFKA_PYTHON_VERSION", "3.0.12")
 POSTGRES_IMAGE = PLATFORM_PIN.get("POSTGRES_IMAGE", "postgres:17.11")
 PSYCOPG_VERSION = PLATFORM_PIN.get("PSYCOPG_VERSION", "3.3.6")
+SCIKIT_LEARN_VERSION = PLATFORM_PIN.get("SCIKIT_LEARN_VERSION", "1.9.1")
 POSTGRES_DB = PLATFORM_PIN.get("POSTGRES_DB", "soclab")
 POSTGRES_USER = PLATFORM_PIN.get("POSTGRES_USER", "soclab")
 POSTGRES_PASSWORD = PLATFORM_PIN.get("POSTGRES_PASSWORD", "soclab_dev_only")
@@ -71,8 +73,10 @@ KAFKA_CONTAINER = "soclab-kafka"
 BRIDGE_CONTAINER = "soclab-ingest-bridge"
 POSTGRES_CONTAINER = "soclab-postgres"
 NORMALIZER_CONTAINER = "soclab-normalizer"
+ML_SCORER_CONTAINER = "soclab-ml-scorer"
 RAW_TOPIC = "soc.alerts.raw"
 NORMALIZED_TOPIC = "soc.ioc.normalized"
+ML_SCORED_TOPIC = "soc.ml.scored"
 DLQ_TOPIC = "soc.dlq"
 
 
@@ -228,12 +232,13 @@ def preflight_pipeline() -> list[str]:
     return problems
 
 def doctor(_: argparse.Namespace) -> int:
-    print("SOC Lab doctor — MVP 0.3.0")
+    print("SOC Lab doctor — MVP 0.4.0")
     print(f"OS: {platform.platform()}")
     print(f"Python: {sys.version.split()[0]}")
     print(f"Pinned Wazuh: {VERSION}")
     print(f"Pinned Kafka: {KAFKA_IMAGE}")
     print(f"Pinned PostgreSQL: {POSTGRES_IMAGE}")
+    print(f"Pinned scikit-learn: {SCIKIT_LEARN_VERSION}")
     failures = 0
 
     for name in ("git", "docker"):
@@ -490,6 +495,7 @@ def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
                 f"KAFKA_PYTHON_VERSION={KAFKA_PYTHON_VERSION}",
                 f"POSTGRES_IMAGE={POSTGRES_IMAGE}",
                 f"PSYCOPG_VERSION={PSYCOPG_VERSION}",
+                f"SCIKIT_LEARN_VERSION={SCIKIT_LEARN_VERSION}",
                 f"POSTGRES_DB={POSTGRES_DB}",
                 f"POSTGRES_USER={POSTGRES_USER}",
                 f"POSTGRES_PASSWORD={POSTGRES_PASSWORD}",
@@ -599,7 +605,7 @@ def kafka_topics(_: argparse.Namespace) -> int:
         ],
         check=False,
     )
-    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, DLQ_TOPIC):
+    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, ML_SCORED_TOPIC, DLQ_TOPIC):
         run(
             [
                 "docker",
@@ -643,7 +649,8 @@ def consume_topic_output(topic: str, timeout_ms: int = 3000, max_messages: int =
 
 def kafka_peek(args: argparse.Namespace) -> int:
     output = consume_topic_output(args.topic, timeout_ms=args.timeout_ms, max_messages=args.max_messages)
-    lines = [x for x in output.splitlines() if x.strip() and not x.startswith("[202")]
+    noise = ("org.apache.kafka.common.errors.TimeoutException", "Processed a total of")
+    lines = [x for x in output.splitlines() if x.strip() and not x.startswith("[202") and not x.startswith(noise)]
     if not lines:
         print(f"No messages read from {args.topic} within timeout.")
         return 1
@@ -715,7 +722,7 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
@@ -736,8 +743,31 @@ def wait_service_stable(name: str, timeout: int = 60, stable_seconds: int = 8) -
     return False
 
 
+def apply_postgres_migration(path: Path) -> int:
+    if not path.exists():
+        print(f"[ERROR] Migration file not found: {path}")
+        return 1
+    sql = path.read_text(encoding="utf-8")
+    cp = subprocess.run(
+        [
+            "docker", "exec", "-i", POSTGRES_CONTAINER,
+            "psql", "-v", "ON_ERROR_STOP=1",
+            "-U", POSTGRES_USER, "-d", POSTGRES_DB, "-X",
+        ],
+        input=sql,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print(f"[OK] Applied PostgreSQL migration: {path.name}")
+    return 0
+
+
 def platform_up(_: argparse.Namespace) -> int:
-    """Start the cumulative MVP 0.3 platform without recreating Wazuh/agent."""
+    """Start the cumulative MVP 0.4 platform without recreating Wazuh/agent."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -745,6 +775,7 @@ def platform_up(_: argparse.Namespace) -> int:
     write_platform_runtime_env(volume)
     unpause_project(PLATFORM_PROJECT, "SOC platform")
 
+    # Bring up the already-validated transport/data path first.
     cmd = platform_compose_base() + ["--profile", "data", "up", "-d", "--build"]
     run(cmd, cwd=PLATFORM)
 
@@ -755,12 +786,23 @@ def platform_up(_: argparse.Namespace) -> int:
 
     create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
     create_topic(NORMALIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(ML_SCORED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
 
     print("Waiting for PostgreSQL health...")
     if not wait_container_healthy(POSTGRES_CONTAINER, timeout=120):
         print("[ERROR] PostgreSQL did not become healthy. Run `python soclab.py postgres-logs`.")
         return 1
+
+    # Existing MVP 0.3 volumes do not re-run docker-entrypoint-initdb.d; migrate explicitly.
+    migration = PLATFORM / "postgres" / "002_ml_schema.sql"
+    if apply_postgres_migration(migration) != 0:
+        print("[ERROR] Could not apply the ML database migration.")
+        return 1
+
+    # Build/start only the new ML service after its tables and output topic exist.
+    cmd = platform_compose_base() + ["--profile", "data", "--profile", "ml", "up", "-d", "--build", "ml-scorer"]
+    run(cmd, cwd=PLATFORM)
 
     print("Waiting for ingest bridge stability...")
     if not wait_service_stable(BRIDGE_CONTAINER, timeout=45, stable_seconds=8):
@@ -774,16 +816,26 @@ def platform_up(_: argparse.Namespace) -> int:
         run(["docker", "logs", "--tail", "120", NORMALIZER_CONTAINER], check=False)
         return 1
 
+    print("Waiting for Random Forest scorer stability...")
+    if not wait_service_stable(ML_SCORER_CONTAINER, timeout=90, stable_seconds=8):
+        print("[ERROR] Random Forest scorer is unstable.")
+        run(["docker", "logs", "--tail", "140", ML_SCORER_CONTAINER], check=False)
+        return 1
+
 
     print(f"[OK] Kafka: {KAFKA_IMAGE}")
     print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
+    print(f"[OK] scikit-learn: {SCIKIT_LEARN_VERSION}")
     print("[OK] Wazuh ingest bridge is running")
     print("[OK] IoC normalizer is running")
+    print("[OK] Random Forest scorer is running")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {ML_SCORED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
     print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
-    print("Next: `python soclab.py ioc-test`")
+    print("[INFO] RF model is an engineering seed only; its synthetic metrics are NOT thesis validation results.")
+    print("Next: `python soclab.py ml-test`")
     return 0
 
 
@@ -839,6 +891,151 @@ def db_counts(_: argparse.Namespace) -> int:
         print(raw)
     return 0
 
+
+
+def preflight_ml_pipeline() -> list[str]:
+    problems = preflight_ioc_pipeline()
+    state = container_state(ML_SCORER_CONTAINER)
+    if state != "running":
+        problems.append(f"ML scorer state is {state!r}; expected 'running'.")
+    elif not wait_container_stable(ML_SCORER_CONTAINER, seconds=3):
+        problems.append("ML scorer is restarting or unstable.")
+    return problems
+
+def find_marker_ml(marker: str, normalized_value: str) -> dict[str, object] | None:
+    sql = f"""
+    SELECT json_build_object(
+        'trace_id', e.trace_id::text,
+        'wazuh_event_id', e.wazuh_event_id,
+        'ioc_id', i.ioc_id::text,
+        'ioc_type', i.ioc_type,
+        'normalized_value', i.normalized_value,
+        'result_id', r.result_id::text,
+        'model_version', r.model_version,
+        'predicted_class', r.predicted_class,
+        'malicious_probability', r.malicious_probability,
+        'feature_schema_version', r.feature_schema_version,
+        'inference_latency_ms', r.inference_latency_ms,
+        'scored_at', r.scored_at
+    )::text
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+      JOIN ml_results r ON r.trace_id=e.trace_id AND r.ioc_id=i.ioc_id
+     WHERE e.full_log LIKE '%{marker}%' AND i.normalized_value='{normalized_value}'
+     ORDER BY r.scored_at DESC
+     LIMIT 1;
+    """
+    raw = db_scalar(sql)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+def wait_marker_ml(marker: str, normalized_value: str, timeout: int = 90) -> dict[str, object] | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            result = find_marker_ml(marker, normalized_value)
+        except RuntimeError:
+            result = None
+        if result:
+            return result
+        time.sleep(2)
+    return None
+
+def ml_test(_: argparse.Namespace) -> int:
+    problems = preflight_ml_pipeline()
+    if problems:
+        print("[FAIL] ML pipeline preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect `ml-logs` / `normalizer-logs`.")
+        return 2
+
+    octet = 10 + (int(uuid.uuid4().hex[:4], 16) % 240)
+    test_ip = f"203.0.113.{octet}"
+    marker = f"soclabml-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker, srcip=test_ip)
+    print("Generated ML end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> Kafka -> normalizer -> Random Forest -> PostgreSQL...")
+
+    result = wait_marker_ml(marker, test_ip, timeout=90)
+    if not result:
+        print("[FAIL] ML score was not persisted within the timeout.")
+        print("Inspect:")
+        print("  python soclab.py bridge-logs")
+        print("  python soclab.py normalizer-logs")
+        print("  python soclab.py ml-logs")
+        return 2
+
+    print("\n[OK] End-to-end Random Forest scoring verified.")
+    print(f"trace_id: {result.get('trace_id')}")
+    print(f"wazuh event_id: {result.get('wazuh_event_id')}")
+    print(f"ioc_id: {result.get('ioc_id')}")
+    print(f"ioc_type: {result.get('ioc_type')}")
+    print(f"normalized_value: {result.get('normalized_value')}")
+    print(f"result_id: {result.get('result_id')}")
+    print(f"model_version: {result.get('model_version')}")
+    print(f"predicted_class: {result.get('predicted_class')}")
+    print(f"malicious_probability: {result.get('malicious_probability')}")
+    print(f"feature_schema_version: {result.get('feature_schema_version')}")
+    print(f"inference_latency_ms: {result.get('inference_latency_ms')}")
+    print(f"topic: {ML_SCORED_TOPIC}")
+    print(f"database: PostgreSQL / {POSTGRES_DB}")
+    print("[INFO] Prediction is from an engineering seed model and is NOT a thesis validation result.")
+    return 0
+
+def ml_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), ML_SCORER_CONTAINER], check=False)
+    return 0
+
+def ml_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    sql = f"""
+    SELECT i.normalized_value || E'\t' || r.predicted_class || E'\t' ||
+           round(r.malicious_probability::numeric,4)::text || E'\t' ||
+           r.model_version || E'\t' || round(r.inference_latency_ms::numeric,4)::text || E'\t' ||
+           to_char(r.scored_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')
+      FROM ml_results r
+      JOIN iocs i ON i.ioc_id=r.ioc_id
+     ORDER BY r.scored_at DESC
+     LIMIT {max(1, min(args.limit, 100))};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("ioc\tprediction\tmalicious_probability\tmodel_version\tlatency_ms\tscored_at_utc")
+    print(cp.stdout.strip() or "(no ML results persisted yet)")
+    return 0
+
+def model_info(_: argparse.Namespace) -> int:
+    if container_state(ML_SCORER_CONTAINER) != "running":
+        print("ML scorer is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    run(["docker", "exec", ML_SCORER_CONTAINER, "cat", "/app/model/metadata.json"], check=False)
+    return 0
+
+def test_ml(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "ml_scorer"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/ml_scorer/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+    )
+    return cp.returncode
 
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
@@ -1017,6 +1214,8 @@ def status(_: argparse.Namespace) -> int:
         print("[WARN] PostgreSQL is not stable. Run `python soclab.py postgres-logs`.")
     if container_state(NORMALIZER_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Normalizer is not stable. Run `python soclab.py normalizer-logs`.")
+    if container_state(ML_SCORER_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] ML scorer is not stable. Run `python soclab.py ml-logs`.")
     return 0
 
 
@@ -1047,7 +1246,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -1057,7 +1256,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.3 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.4 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1077,7 +1276,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.3.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.4.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1094,7 +1293,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.3: Kafka, bridge, PostgreSQL and normalizer").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.4: Kafka, PostgreSQL, normalizer and Random Forest scorer").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -1116,6 +1315,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("kafka-test", help="Generate a unique Wazuh event and prove it reaches Kafka").set_defaults(func=kafka_test)
     sub.add_parser("ioc-test", help="Prove two events become one persisted IoC with two observations").set_defaults(func=ioc_test)
     sub.add_parser("ioc-expire", help="Apply the local valid_until lifecycle rule now").set_defaults(func=ioc_expire)
+    sub.add_parser("ml-test", help="Generate an event and prove end-to-end Random Forest scoring").set_defaults(func=ml_test)
+    mlp = sub.add_parser("ml-peek", help="Show recent persisted Random Forest scoring results")
+    mlp.add_argument("--limit", type=int, default=10)
+    mlp.set_defaults(func=ml_peek)
+    mll = sub.add_parser("ml-logs", help="Show Random Forest scorer logs")
+    mll.add_argument("--tail", type=int, default=140)
+    mll.set_defaults(func=ml_logs)
+    sub.add_parser("model-info", help="Show metadata for the engineering seed Random Forest model").set_defaults(func=model_info)
 
     dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
     dp.add_argument("--limit", type=int, default=10)
@@ -1132,6 +1339,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("kafka-down", help="Stop the SOC platform while preserving volumes").set_defaults(func=kafka_down)
     sub.add_parser("test-bridge", help="Run local envelope unit tests").set_defaults(func=test_bridge)
     sub.add_parser("test-normalizer", help="Run local IoC normalization unit tests").set_defaults(func=test_normalizer)
+    sub.add_parser("test-ml", help="Run local ML feature extraction unit tests").set_defaults(func=test_ml)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 
     rp = sub.add_parser("reset", help="Delete locally managed runtime volumes and vendor checkout")

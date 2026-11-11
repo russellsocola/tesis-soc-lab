@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — Feature pipeline + Random Forest engineering scorer
+
+- Agrega `soclab-ml-scorer`.
+- Fija scikit-learn `1.9.1`.
+- Agrega feature schema `0.4.0`.
+- Agrega modelo Random Forest semilla determinista, marcado `NOT_FOR_RESEARCH_CLAIMS`.
+- Agrega migración `002_ml_schema.sql` con `ml_models`, `ml_results` y `v_ml_latest`.
+- Agrega topic `soc.ml.scored` con retención de 7 días.
+- Agrega `ml-test`, `ml-peek`, `ml-logs`, `model-info` y `test-ml`.
+- `platform-up` aplica migraciones de PostgreSQL sobre volúmenes existentes antes de iniciar el scorer.
+- El normalizer añade `rule_level` y `rule_description` a provenance para feature engineering reproducible.
+- Registra la validación E2E de MVP 0.3.1.
+
 ## 0.3.1 — Normalizer persistence hotfix
 
 - Fixes the first-message persistence failure in `soclab-normalizer`.
