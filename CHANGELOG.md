@@ -1,3 +1,11 @@
+# MVP 0.9.1-hotfix1
+
+- Hardened TV2 CUS-1 acceptance demo against burst timing ambiguity.
+- Completion now validates the exact generated source markers, not only row count.
+- Failed runs print the exact missing marker(s) for Wazuh/bridge/normalizer diagnosis.
+- `cus1-demo` default interval increased to 0.60 s for live-demo reliability; `demo-burst` remains fast for visualization.
+- CUS-1 validation now reports `run_observations` separately from cumulative `total_observations`, avoiding misleading counts after repeated demos.
+
 # Changelog
 
 ## 0.9.1 — TV2/CUS-1 demo hardening

@@ -1028,15 +1028,29 @@ def _query_cus1_rows(prefix: str) -> list[dict[str, object]]:
     return rows
 
 
-def _wait_cus1_rows(prefix: str, expected: int, timeout: int = 90) -> list[dict[str, object]]:
+def _wait_cus1_rows(prefix: str, expected: int, timeout: int = 90, expected_markers: set[str] | None = None) -> list[dict[str, object]]:
+    """Wait for CUS-1 evidence. When markers are supplied, require every generated marker.
+
+    Marker-based completion prevents duplicate/cumulative IoC rows from masking a missing
+    event and makes TV2 failures diagnosable by the exact source marker.
+    """
     deadline=time.time()+timeout
     last: list[dict[str, object]]=[]
     while time.time() < deadline:
         last=_query_cus1_rows(prefix)
-        if len(last) >= expected:
+        if expected_markers is not None:
+            seen={str(x.get('marker') or '') for x in last}
+            if expected_markers.issubset(seen):
+                return last
+        elif len(last) >= expected:
             return last
         time.sleep(1.5)
     return last
+
+
+def _missing_cus1_markers(rows: list[dict[str, object]], expected_markers: set[str]) -> list[str]:
+    seen={str(x.get('marker') or '') for x in rows}
+    return sorted(expected_markers-seen)
 
 
 def _print_cus1_rows(rows: list[dict[str, object]]) -> None:
@@ -1112,18 +1126,25 @@ def cus1_demo(args: argparse.Namespace) -> int:
     print('Safety: TEST-NET addresses only; synthetic local log injection; no attack traffic leaves the host.')
     print(f'Visual monitor: http://localhost:{ANALYST_CONSOLE_PORT}')
     print('\n[1/4] Generating controlled SSH failure burst...')
+    expected_markers: set[str]=set()
     for event_idx in range(per):
         for attacker_idx, ip in enumerate(sources, start=1):
             marker=f"{run_tag}-a{attacker_idx:02d}-e{event_idx+1:02d}"
+            expected_markers.add(marker)
             append_synthetic_event(username=marker,srcip=ip)
             if interval:
                 time.sleep(interval)
     print('[2/4] Waiting for Wazuh -> Kafka -> normalizer -> PostgreSQL...')
-    rows=_wait_cus1_rows(run_tag, expected, timeout=max(30,int(args.timeout)))
+    rows=_wait_cus1_rows(run_tag, expected, timeout=max(30,int(args.timeout)), expected_markers=expected_markers)
     _print_cus1_rows(rows)
-    if len(rows) < expected:
-        print(f'\n[FAIL] Expected {expected} normalized events, found {len(rows)}.')
-        print('Inspect `python soclab.py bridge-logs` and `python soclab.py normalizer-logs`.')
+    missing=_missing_cus1_markers(rows, expected_markers)
+    if missing:
+        print(f'\n[FAIL] Expected {expected} generated markers; {len(missing)} did not reach normalized PostgreSQL state.')
+        print('  Missing marker(s):')
+        for marker in missing:
+            print(f'    - {marker}')
+        print('  Diagnostic: verify the same marker in Wazuh, then bridge/normalizer logs.')
+        print(f'  Re-check later with: python soclab.py cus1-watch --run-tag {run_tag} --expected {expected} --timeout 30')
         return 2
     unique_origins=sorted({str(x['normalized_value']) for x in rows})
     unique_traces={str(x['trace_id']) for x in rows}
@@ -1133,8 +1154,10 @@ def cus1_demo(args: argparse.Namespace) -> int:
     print(f'  Trace IDs:       {len(unique_traces)}/{expected}')
     print(f'  Source IoCs:     {len(unique_origins)}/{attackers}')
     for ip in unique_origins:
-        obs=max(int(x['observation_count']) for x in rows if x['normalized_value']==ip)
-        print(f'  {ip:<15} {source_network_label(ip):<10} lifecycle=ACTIVE/managed observations={obs}')
+        ip_rows=[x for x in rows if x['normalized_value']==ip]
+        run_obs=len({str(x['marker']) for x in ip_rows})
+        total_obs=max(int(x['observation_count']) for x in ip_rows)
+        print(f'  {ip:<15} {source_network_label(ip):<10} lifecycle=ACTIVE/managed run_observations={run_obs}/{per} total_observations={total_obs}')
     sample=rows[-1]
     print('\n[4/4] Traceability sample')
     print(f"  source marker   -> {sample['marker']}")
@@ -2663,7 +2686,7 @@ def test_research(_: argparse.Namespace) -> int:
     return cp.returncode
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.9.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.9.1-hotfix1")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -2785,7 +2808,7 @@ def build_parser() -> argparse.ArgumentParser:
     cdemo = sub.add_parser("cus1-demo", help="Run and verify the complete TV2 CUS-1 multi-source live demonstration")
     cdemo.add_argument("--attackers", type=int, default=4)
     cdemo.add_argument("--events-per-attacker", type=int, default=2)
-    cdemo.add_argument("--interval", type=float, default=0.25)
+    cdemo.add_argument("--interval", type=float, default=0.60)
     cdemo.add_argument("--timeout", type=int, default=90)
     cdemo.set_defaults(func=cus1_demo)
 
