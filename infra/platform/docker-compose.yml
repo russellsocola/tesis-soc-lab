@@ -68,6 +68,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
       - ./postgres/002_ml_schema.sql:/docker-entrypoint-initdb.d/002_ml_schema.sql:ro
+      - ./postgres/003_cluster_schema.sql:/docker-entrypoint-initdb.d/003_cluster_schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soclab} -d ${POSTGRES_DB:-soclab}"]
       interval: 5s
@@ -115,6 +116,32 @@ services:
       KAFKA_GROUP_ID: soclab-rf-v0.4.1
       DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
       MODEL_PATH: /app/model/model.joblib
+      MODEL_METADATA_PATH: /app/model/metadata.json
+      LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  mbk-clusterer:
+    profiles: ["cluster"]
+    build:
+      context: ../../services/mbk_clusterer
+      args:
+        KAFKA_PYTHON_VERSION: ${KAFKA_PYTHON_VERSION:-3.0.12}
+        PSYCOPG_VERSION: ${PSYCOPG_VERSION:-3.3.6}
+        SCIKIT_LEARN_VERSION: ${SCIKIT_LEARN_VERSION:-1.9.1}
+    container_name: soclab-mbk-clusterer
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_INPUT_TOPIC: soc.ioc.normalized
+      KAFKA_OUTPUT_TOPIC: soc.ml.clustered
+      KAFKA_GROUP_ID: soclab-mbk-v0.5
+      DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
+      MODEL_PATH: /app/model/model.joblib
+      SCALER_PATH: /app/model/scaler.joblib
       MODEL_METADATA_PATH: /app/model/metadata.json
       LOG_LEVEL: INFO
     depends_on:

@@ -1,0 +1,29 @@
+{
+  "schema_version": "0.5.0",
+  "result_id": "00000000-0000-5000-8000-000000000001",
+  "trace_id": "00000000-0000-5000-8000-000000000002",
+  "wazuh_event_id": "1794066600.3478",
+  "ioc_id": "00000000-0000-5000-8000-000000000003",
+  "ioc_type": "ipv4",
+  "normalized_value": "203.0.113.109",
+  "clustering": {
+    "cluster_id": 1,
+    "distance_to_centroid": 1.2345,
+    "anomaly_signal": 0.4152,
+    "distance_reference_p95": 2.97276483,
+    "distance_metric": "euclidean_on_standardized_features"
+  },
+  "model": {
+    "name": "soclab-mini-batch-kmeans",
+    "version": "mbk-0.1.0-engineering-seed",
+    "algorithm": "MiniBatchKMeans",
+    "validation_status": "NOT_FOR_RESEARCH_CLAIMS"
+  },
+  "features": {
+    "schema_version": "0.4.1",
+    "names": ["type_ipv4", "type_ipv6", "type_domain", "type_url", "length", "entropy", "digit_ratio", "alpha_ratio", "special_ratio", "dot_count", "hyphen_count", "slash_count", "question_count", "colon_count", "percent_count", "unique_char_ratio", "ipv4_octet_mean", "ipv4_octet_std", "ipv4_is_rfc1918", "ipv4_is_global", "ipv4_is_documentation", "ipv4_is_loopback", "ipv4_is_multicast", "domain_label_count", "url_path_depth", "url_query_param_count", "rule_level", "observation_count"],
+    "values": {}
+  },
+  "inference_latency_ms": 2.5,
+  "clustered_at_epoch_ms": 1794066601832
+}

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 — Mini-Batch K-Means engineering clustering
+
+- Agrega `soclab-mbk-clusterer` en paralelo con el Random Forest.
+- Reutiliza exactamente `feature_schema_version=0.4.1` (28 features).
+- Agrega `StandardScaler` + `MiniBatchKMeans(n_clusters=4)` como engineering seed.
+- Agrega modelo `mbk-0.1.0-engineering-seed` con `validation_status=NOT_FOR_RESEARCH_CLAIMS`.
+- Agrega tópico `soc.ml.clustered` con retención de 7 días.
+- Agrega migración `003_cluster_schema.sql` con `cluster_results` y `v_cluster_latest`.
+- Persiste `cluster_id`, distancia euclídea al centroide, `anomaly_signal`, features, versión y latencia.
+- `anomaly_signal` se define como distancia/p95 del dataset semilla, limitada a [0,1]; no es probabilidad.
+- Agrega `cluster-test`, `cluster-peek`, `cluster-logs`, `cluster-model-info` y `test-cluster`.
+- `cluster-test` intenta demostrar RF y MBK para el mismo `trace_id`.
+- Agrega ADR-0008 y contrato `ml-clustered-v0.5`.
+- Registra la validación local de MVP 0.4.1 del 2026-11-07.
+
 ## 0.4.1 — Feature semantics hardening
 
 - Versiona el feature schema a `0.4.1`.

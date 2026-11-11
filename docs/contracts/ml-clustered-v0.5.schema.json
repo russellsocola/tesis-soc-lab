@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SOC Lab Mini-Batch K-Means clustering result v0.5.0",
+  "type": "object",
+  "required": ["schema_version", "result_id", "trace_id", "wazuh_event_id", "ioc_id", "ioc_type", "normalized_value", "clustering", "model", "features", "inference_latency_ms", "clustered_at_epoch_ms"],
+  "properties": {
+    "schema_version": {"const": "0.5.0"},
+    "result_id": {"type": "string", "format": "uuid"},
+    "trace_id": {"type": "string", "format": "uuid"},
+    "wazuh_event_id": {"type": "string"},
+    "ioc_id": {"type": "string", "format": "uuid"},
+    "ioc_type": {"type": "string"},
+    "normalized_value": {"type": "string"},
+    "clustering": {
+      "type": "object",
+      "required": ["cluster_id", "distance_to_centroid", "anomaly_signal", "distance_reference_p95", "distance_metric"],
+      "properties": {
+        "cluster_id": {"type": "integer", "minimum": 0},
+        "distance_to_centroid": {"type": "number", "minimum": 0},
+        "anomaly_signal": {"type": "number", "minimum": 0, "maximum": 1},
+        "distance_reference_p95": {"type": "number", "minimum": 0},
+        "distance_metric": {"const": "euclidean_on_standardized_features"}
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["name", "version", "algorithm", "validation_status"],
+      "properties": {
+        "name": {"const": "soclab-mini-batch-kmeans"},
+        "version": {"type": "string"},
+        "algorithm": {"const": "MiniBatchKMeans"},
+        "validation_status": {"const": "NOT_FOR_RESEARCH_CLAIMS"}
+      }
+    },
+    "features": {
+      "type": "object",
+      "required": ["schema_version", "names", "values"],
+      "properties": {
+        "schema_version": {"const": "0.4.1"},
+        "names": {"type": "array", "minItems": 28, "maxItems": 28, "items": {"type": "string"}},
+        "values": {"type": "object"}
+      }
+    },
+    "inference_latency_ms": {"type": "number", "minimum": 0},
+    "clustered_at_epoch_ms": {"type": "integer", "minimum": 0}
+  }
+}

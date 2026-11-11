@@ -5,6 +5,7 @@ MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
 MVP 0.3.1: normalized IoCs -> PostgreSQL + Kafka.
 MVP 0.4.1: feature-semantics hardening + Random Forest engineering scoring.
+MVP 0.5.0: Mini-Batch K-Means engineering clustering signal.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -74,9 +75,11 @@ BRIDGE_CONTAINER = "soclab-ingest-bridge"
 POSTGRES_CONTAINER = "soclab-postgres"
 NORMALIZER_CONTAINER = "soclab-normalizer"
 ML_SCORER_CONTAINER = "soclab-ml-scorer"
+MBK_CLUSTERER_CONTAINER = "soclab-mbk-clusterer"
 RAW_TOPIC = "soc.alerts.raw"
 NORMALIZED_TOPIC = "soc.ioc.normalized"
 ML_SCORED_TOPIC = "soc.ml.scored"
+ML_CLUSTERED_TOPIC = "soc.ml.clustered"
 DLQ_TOPIC = "soc.dlq"
 
 
@@ -605,7 +608,7 @@ def kafka_topics(_: argparse.Namespace) -> int:
         ],
         check=False,
     )
-    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, ML_SCORED_TOPIC, DLQ_TOPIC):
+    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, ML_SCORED_TOPIC, ML_CLUSTERED_TOPIC, DLQ_TOPIC):
         run(
             [
                 "docker",
@@ -722,7 +725,7 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
@@ -767,7 +770,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start the cumulative MVP 0.4.1 platform without recreating Wazuh/agent."""
+    """Start cumulative MVP 0.5 without recreating Wazuh/agent or deleting data."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -787,6 +790,7 @@ def platform_up(_: argparse.Namespace) -> int:
     create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
     create_topic(NORMALIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(ML_SCORED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(ML_CLUSTERED_TOPIC, 7 * 24 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
 
     print("Waiting for PostgreSQL health...")
@@ -800,8 +804,17 @@ def platform_up(_: argparse.Namespace) -> int:
         print("[ERROR] Could not apply the ML database migration.")
         return 1
 
-    # Build/start only the new ML service after its tables and output topic exist.
-    cmd = platform_compose_base() + ["--profile", "data", "--profile", "ml", "up", "-d", "--build", "ml-scorer"]
+    # Existing volumes do not re-run docker-entrypoint-initdb.d; migrate explicitly.
+    cluster_migration = PLATFORM / "postgres" / "003_cluster_schema.sql"
+    if apply_postgres_migration(cluster_migration) != 0:
+        print("[ERROR] Could not apply the clustering database migration.")
+        return 1
+
+    # Build/start both analytical branches after their tables/topics exist.
+    cmd = platform_compose_base() + [
+        "--profile", "data", "--profile", "ml", "--profile", "cluster",
+        "up", "-d", "--build", "ml-scorer", "mbk-clusterer"
+    ]
     run(cmd, cwd=PLATFORM)
 
     print("Waiting for ingest bridge stability...")
@@ -822,6 +835,11 @@ def platform_up(_: argparse.Namespace) -> int:
         run(["docker", "logs", "--tail", "140", ML_SCORER_CONTAINER], check=False)
         return 1
 
+    print("Waiting for Mini-Batch K-Means clusterer stability...")
+    if not wait_service_stable(MBK_CLUSTERER_CONTAINER, timeout=90, stable_seconds=8):
+        print("[ERROR] Mini-Batch K-Means clusterer is unstable.")
+        run(["docker", "logs", "--tail", "160", MBK_CLUSTERER_CONTAINER], check=False)
+        return 1
 
     print(f"[OK] Kafka: {KAFKA_IMAGE}")
     print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
@@ -829,13 +847,15 @@ def platform_up(_: argparse.Namespace) -> int:
     print("[OK] Wazuh ingest bridge is running")
     print("[OK] IoC normalizer is running")
     print("[OK] Random Forest scorer is running")
+    print("[OK] Mini-Batch K-Means clusterer is running")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {ML_SCORED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {ML_CLUSTERED_TOPIC}: retention 7 d")
     print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
     print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
-    print("[INFO] RF model is an engineering seed only; its synthetic metrics are NOT thesis validation results.")
-    print("Next: `python soclab.py ml-test`")
+    print("[INFO] RF and MBK models are engineering seeds only; their synthetic diagnostics are NOT thesis validation results.")
+    print("Next: `python soclab.py cluster-test` (or `python soclab.py ml-test` for RF only)")
     return 0
 
 
@@ -1069,6 +1089,197 @@ def feature_check(_: argparse.Namespace) -> int:
             print(f"  {key}: {d[key]}")
     return 0
 
+
+def preflight_cluster_pipeline() -> list[str]:
+    problems = preflight_ml_pipeline()
+    state = container_state(MBK_CLUSTERER_CONTAINER)
+    if state != "running":
+        problems.append(f"MBK clusterer state is {state!r}; expected 'running'.")
+    elif not wait_container_stable(MBK_CLUSTERER_CONTAINER, seconds=3):
+        problems.append("MBK clusterer is restarting or unstable.")
+    return problems
+
+
+def find_marker_cluster(marker: str, normalized_value: str) -> dict[str, object] | None:
+    sql = f"""
+    SELECT json_build_object(
+        'trace_id', e.trace_id::text,
+        'wazuh_event_id', e.wazuh_event_id,
+        'ioc_id', i.ioc_id::text,
+        'ioc_type', i.ioc_type,
+        'normalized_value', i.normalized_value,
+        'cluster_result_id', c.result_id::text,
+        'cluster_model_version', c.model_version,
+        'cluster_id', c.cluster_id,
+        'distance_to_centroid', c.distance_to_centroid,
+        'anomaly_signal', c.anomaly_signal,
+        'feature_schema_version', c.feature_schema_version,
+        'cluster_latency_ms', c.inference_latency_ms,
+        'rf_result_id', r.result_id::text,
+        'rf_model_version', r.model_version,
+        'rf_predicted_class', r.predicted_class,
+        'rf_malicious_probability', r.malicious_probability,
+        'rf_latency_ms', r.inference_latency_ms
+    )::text
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+      JOIN cluster_results c ON c.trace_id=e.trace_id AND c.ioc_id=i.ioc_id
+      LEFT JOIN LATERAL (
+          SELECT mr.* FROM ml_results mr
+           WHERE mr.trace_id=e.trace_id AND mr.ioc_id=i.ioc_id
+           ORDER BY mr.scored_at DESC LIMIT 1
+      ) r ON TRUE
+     WHERE e.full_log LIKE '%{marker}%' AND i.normalized_value='{normalized_value}'
+     ORDER BY c.clustered_at DESC
+     LIMIT 1;
+    """
+    raw = db_scalar(sql)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def wait_marker_cluster(marker: str, normalized_value: str, timeout: int = 90) -> dict[str, object] | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            result = find_marker_cluster(marker, normalized_value)
+        except RuntimeError:
+            result = None
+        if result:
+            return result
+        time.sleep(2)
+    return None
+
+
+def cluster_test(_: argparse.Namespace) -> int:
+    problems = preflight_cluster_pipeline()
+    if problems:
+        print("[FAIL] Hybrid analytical pipeline preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect `cluster-logs`, `ml-logs` and `normalizer-logs`.")
+        return 2
+
+    octet = 10 + (int(uuid.uuid4().hex[:4], 16) % 240)
+    test_ip = f"203.0.113.{octet}"
+    marker = f"soclabmbk-{uuid.uuid4().hex[:8]}"
+    path, line = append_synthetic_event(username=marker, srcip=test_ip)
+    print("Generated hybrid RF + MBK end-to-end test event:")
+    print(line)
+    print(f"Source file: {path}")
+    print("Waiting for Wazuh -> Kafka -> normalizer -> RF + Mini-Batch K-Means -> PostgreSQL...")
+
+    result = wait_marker_cluster(marker, test_ip, timeout=100)
+    if not result:
+        print("[FAIL] MBK clustering result was not persisted within the timeout.")
+        print("Inspect:")
+        print("  python soclab.py bridge-logs")
+        print("  python soclab.py normalizer-logs")
+        print("  python soclab.py ml-logs")
+        print("  python soclab.py cluster-logs")
+        return 2
+
+    # RF and MBK consume the same normalized message independently. Give RF a brief
+    # opportunity to finish so the test can demonstrate both signals for one trace.
+    if not result.get("rf_result_id"):
+        rf_deadline = time.time() + 15
+        while time.time() < rf_deadline:
+            refreshed = find_marker_cluster(marker, test_ip)
+            if refreshed and refreshed.get("rf_result_id"):
+                result = refreshed
+                break
+            time.sleep(1)
+
+    print("\n[OK] End-to-end Mini-Batch K-Means clustering verified.")
+    print(f"trace_id: {result.get('trace_id')}")
+    print(f"wazuh event_id: {result.get('wazuh_event_id')}")
+    print(f"ioc_id: {result.get('ioc_id')}")
+    print(f"ioc_type: {result.get('ioc_type')}")
+    print(f"normalized_value: {result.get('normalized_value')}")
+    print(f"cluster_result_id: {result.get('cluster_result_id')}")
+    print(f"model_version: {result.get('cluster_model_version')}")
+    print(f"cluster_id: {result.get('cluster_id')}")
+    print(f"distance_to_centroid: {result.get('distance_to_centroid')}")
+    print(f"anomaly_signal: {result.get('anomaly_signal')}")
+    print(f"feature_schema_version: {result.get('feature_schema_version')}")
+    print(f"inference_latency_ms: {result.get('cluster_latency_ms')}")
+    print(f"topic: {ML_CLUSTERED_TOPIC}")
+    print(f"database: PostgreSQL / {POSTGRES_DB}")
+    print("[INFO] anomaly_signal is an engineering-normalized distance, NOT a maliciousness probability.")
+    if result.get("rf_result_id"):
+        print("\n--- Parallel Random Forest signal for the same trace ---")
+        print(f"rf_model_version: {result.get('rf_model_version')}")
+        print(f"rf_predicted_class: {result.get('rf_predicted_class')}")
+        print(f"rf_malicious_probability: {result.get('rf_malicious_probability')}")
+        print(f"rf_inference_latency_ms: {result.get('rf_latency_ms')}")
+        print("[OK] Same IoC/trace produced both RF and MBK analytical signals.")
+    else:
+        print("[WARN] MBK result exists but matching RF result was not found yet for the same trace.")
+    print("[INFO] MBK model is an engineering seed and is NOT a thesis validation result.")
+    return 0
+
+
+def cluster_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), MBK_CLUSTERER_CONTAINER], check=False)
+    return 0
+
+
+def cluster_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    sql = f"""
+    SELECT i.normalized_value || E'\t' || c.cluster_id::text || E'\t' ||
+           round(c.distance_to_centroid::numeric,4)::text || E'\t' ||
+           round(c.anomaly_signal::numeric,4)::text || E'\t' || c.model_version || E'\t' ||
+           round(c.inference_latency_ms::numeric,4)::text || E'\t' ||
+           COALESCE(r.predicted_class,'-') || E'\t' ||
+           COALESCE(round(r.malicious_probability::numeric,4)::text,'-') || E'\t' ||
+           to_char(c.clustered_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')
+      FROM cluster_results c
+      JOIN iocs i ON i.ioc_id=c.ioc_id
+      LEFT JOIN LATERAL (
+          SELECT mr.* FROM ml_results mr
+           WHERE mr.trace_id=c.trace_id AND mr.ioc_id=c.ioc_id
+           ORDER BY mr.scored_at DESC LIMIT 1
+      ) r ON TRUE
+     ORDER BY c.clustered_at DESC
+     LIMIT {max(1, min(args.limit, 100))};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("ioc\tcluster\tdistance\tanomaly_signal\tmbk_model\tmbk_latency_ms\trf_class\trf_probability\tclustered_at_utc")
+    print(cp.stdout.strip() or "(no clustering results persisted yet)")
+    return 0
+
+
+def cluster_model_info(_: argparse.Namespace) -> int:
+    if container_state(MBK_CLUSTERER_CONTAINER) != "running":
+        print("MBK clusterer is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    run(["docker", "exec", MBK_CLUSTERER_CONTAINER, "cat", "/app/model/metadata.json"], check=False)
+    return 0
+
+
+def test_cluster(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "mbk_clusterer"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/mbk_clusterer/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT), env=env, text=True,
+    )
+    return cp.returncode
+
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
     return 0
@@ -1248,6 +1459,8 @@ def status(_: argparse.Namespace) -> int:
         print("[WARN] Normalizer is not stable. Run `python soclab.py normalizer-logs`.")
     if container_state(ML_SCORER_CONTAINER) not in {"running", "missing"}:
         print("[WARN] ML scorer is not stable. Run `python soclab.py ml-logs`.")
+    if container_state(MBK_CLUSTERER_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] MBK clusterer is not stable. Run `python soclab.py cluster-logs`.")
     return 0
 
 
@@ -1278,7 +1491,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "--profile", "ml", "--profile", "cluster", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -1288,7 +1501,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.4.1 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.5 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1308,7 +1521,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.4.1")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.5.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1325,7 +1538,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.4.1: hardened feature semantics + Random Forest scorer").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.5: RF + Mini-Batch K-Means analytical branches").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -1355,6 +1568,14 @@ def build_parser() -> argparse.ArgumentParser:
     mll.add_argument("--tail", type=int, default=140)
     mll.set_defaults(func=ml_logs)
     sub.add_parser("model-info", help="Show metadata for the engineering seed Random Forest model").set_defaults(func=model_info)
+    sub.add_parser("cluster-test", help="Generate an event and prove end-to-end Mini-Batch K-Means clustering").set_defaults(func=cluster_test)
+    cp = sub.add_parser("cluster-peek", help="Show recent MBK clustering results with matching RF signal")
+    cp.add_argument("--limit", type=int, default=10)
+    cp.set_defaults(func=cluster_peek)
+    cl = sub.add_parser("cluster-logs", help="Show Mini-Batch K-Means clusterer logs")
+    cl.add_argument("--tail", type=int, default=160)
+    cl.set_defaults(func=cluster_logs)
+    sub.add_parser("cluster-model-info", help="Show metadata for the engineering seed Mini-Batch K-Means model").set_defaults(func=cluster_model_info)
 
     dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
     dp.add_argument("--limit", type=int, default=10)
@@ -1372,6 +1593,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-bridge", help="Run local envelope unit tests").set_defaults(func=test_bridge)
     sub.add_parser("test-normalizer", help="Run local IoC normalization unit tests").set_defaults(func=test_normalizer)
     sub.add_parser("test-ml", help="Run local ML feature extraction unit tests").set_defaults(func=test_ml)
+    sub.add_parser("test-cluster", help="Run local MBK math/schema regression tests").set_defaults(func=test_cluster)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 

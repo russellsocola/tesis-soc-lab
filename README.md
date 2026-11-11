@@ -1,31 +1,10 @@
-# tesis-soc-lab — MVP 0.4.1
+# tesis-soc-lab — MVP 0.5.0
 
-**Feature semantics hardening sobre el pipeline Random Forest ya validado.**
+**Random Forest + Mini-Batch K-Means en paralelo sobre el mismo IoC normalizado y el mismo feature schema 0.4.1.**
 
-MVP 0.4.1 es acumulativo sobre MVP 0.4. Conserva Wazuh, el agente, Kafka, PostgreSQL, el bridge, el normalizer y el scorer; únicamente corrige la semántica del vector de features antes de incorporar Mini-Batch K-Means.
+MVP 0.5 es acumulativo sobre MVP 0.4.1. No elimina Wazuh, Kafka, PostgreSQL ni resultados históricos.
 
-> El modelo sigue siendo un **engineering seed**. Su `validation_status` es `NOT_FOR_RESEARCH_CLAIMS`; sus métricas sintéticas no son resultados de tesis.
-
-## Qué cambia
-
-- `feature_schema_version`: **0.4.1**.
-- `model_version`: **rf-0.1.1-engineering-seed**.
-- `domain_label_count` solo aplica a `domain` y al hostname de `url`.
-- Se elimina `ipv4_is_private`.
-- Se agregan propiedades explícitas de IPv4:
-  - `ipv4_is_rfc1918`;
-  - `ipv4_is_global`;
-  - `ipv4_is_documentation`;
-  - `ipv4_is_loopback`;
-  - `ipv4_is_multicast`.
-- Vector: **28 features**.
-- Consumer group RF: `soclab-rf-v0.4.1`.
-
-## Por qué
-
-La ejecución validada de MVP 0.4 mostró que `203.0.113.222` producía `domain_label_count=4` y `ipv4_is_private=1`. El primer valor confundía octetos con labels DNS; el segundo heredaba la semántica amplia de `ipaddress.is_private`, que no equivale estrictamente a RFC1918.
-
-MVP 0.4.1 elimina esas ambigüedades antes de reutilizar el vector en Random Forest y Mini-Batch K-Means.
+> RF y MBK continúan siendo **engineering seeds**. Sus métricas sintéticas y señales no son resultados de tesis. Ambos artefactos usan `validation_status=NOT_FOR_RESEARCH_CLAIMS`.
 
 ## Arquitectura
 
@@ -33,149 +12,149 @@ MVP 0.4.1 elimina esas ambigüedades antes de reutilizar el vector en Random For
 Wazuh -> soc.alerts.raw -> Normalizer -> soc.ioc.normalized
                                       -> PostgreSQL
 
-soc.ioc.normalized -> Feature Extractor 0.4.1 -> Random Forest rf-0.1.1
-                                                -> PostgreSQL ml_results
-                                                -> soc.ml.scored
+soc.ioc.normalized
+  ├──> Feature Extractor 0.4.1 -> Random Forest rf-0.1.1 -> soc.ml.scored
+  │                               -> ml_results
+  │
+  └──> Feature Extractor 0.4.1 -> StandardScaler -> Mini-Batch K-Means mbk-0.1.0
+                                  -> cluster_results
+                                  -> soc.ml.clustered
 ```
 
-## Versiones fijadas
+Los dos `feature_extractor.py` son copias byte-a-byte y `test-cluster` verifica que no diverjan.
 
-- Wazuh Docker: **4.14.9**
-- Apache Kafka: **4.3.2**
-- `kafka-python`: **3.0.12**
-- PostgreSQL: **17.11**
-- Psycopg: **3.3.6**
-- scikit-learn: **1.9.1**
+## Mini-Batch K-Means
 
-## Uso sobre tu stack 0.4 existente
+Modelo semilla:
 
-No borres contenedores, topics ni volúmenes. Extrae el ZIP y ejecuta:
+```text
+model_version = mbk-0.1.0-engineering-seed
+algorithm = MiniBatchKMeans
+n_clusters = 4
+feature_schema_version = 0.4.1
+validation_status = NOT_FOR_RESEARCH_CLAIMS
+```
+
+Antes del clustering se aplica `StandardScaler` para evitar que las features de mayor escala dominen la distancia euclídea.
+
+La salida incluye:
+
+- `cluster_id`;
+- `distance_to_centroid`;
+- `anomaly_signal`;
+- versión del modelo;
+- versión del feature schema;
+- vector de features;
+- latencia de inferencia.
+
+`anomaly_signal = min(distance_to_centroid / p95_seed, 1.0)`.
+
+**No es una probabilidad de ataque.** Es una escala de ingeniería de alejamiento respecto del centroide usando el p95 de distancias del dataset semilla como referencia.
+
+## Uso sobre el stack 0.4.1
+
+No borres contenedores ni volúmenes. Extrae este ZIP y ejecuta:
 
 ```powershell
-python soclab.py test-ml
-python soclab.py feature-check
+python soclab.py test-cluster
 python soclab.py platform-up
 python soclab.py status
-python soclab.py model-info
-python soclab.py ml-test
-python soclab.py ml-peek
-python soclab.py kafka-peek --topic soc.ml.scored --tail 3
+python soclab.py cluster-model-info
+python soclab.py cluster-logs
+python soclab.py cluster-test
+python soclab.py cluster-peek
+python soclab.py kafka-peek --topic soc.ml.clustered --tail 3
 ```
 
-`platform-up` reutiliza PostgreSQL y Kafka existentes. El nuevo modelo queda registrado como otra versión; los resultados 0.4.0 no se eliminan.
+También puedes volver a comprobar RF:
+
+```powershell
+python soclab.py ml-test
+```
 
 ## Criterios de aceptación
 
-### Pruebas locales
+### 1. Pruebas locales
 
 ```powershell
-python soclab.py test-ml
+python soclab.py test-cluster
 ```
 
-Debe terminar con **7 tests OK**.
+Debe terminar con **5 tests OK**, incluyendo comparación hash del feature extractor RF/MBK.
 
-También puedes imprimir la semántica corregida sin Docker:
-
-```powershell
-python soclab.py feature-check
-```
-
-### Metadatos
+### 2. Plataforma
 
 ```powershell
-python soclab.py model-info
+python soclab.py platform-up
 ```
 
 Debe mostrar:
 
 ```text
-model_version = rf-0.1.1-engineering-seed
-feature_schema_version = 0.4.1
-validation_status = NOT_FOR_RESEARCH_CLAIMS
+[OK] Random Forest scorer is running
+[OK] Mini-Batch K-Means clusterer is running
+[OK] Topic soc.ml.clustered: retention 7 d
 ```
 
-### Prueba E2E
+### 3. Modelo
 
 ```powershell
-python soclab.py ml-test
+python soclab.py cluster-model-info
 ```
 
-Criterio:
+Debe mostrar `mbk-0.1.0-engineering-seed`, feature schema 0.4.1 y `NOT_FOR_RESEARCH_CLAIMS`.
+
+### 4. E2E
+
+```powershell
+python soclab.py cluster-test
+```
+
+Criterio principal:
 
 ```text
-[OK] End-to-end Random Forest scoring verified.
+[OK] End-to-end Mini-Batch K-Means clustering verified.
 ```
 
-### Semántica esperada para TEST-NET-3
-
-En el payload de una IP `203.0.113.x`:
+Idealmente también:
 
 ```text
-ipv4_is_rfc1918      = 0
-ipv4_is_global       = 0
-ipv4_is_documentation= 1
-ipv4_is_loopback     = 0
-ipv4_is_multicast    = 0
-domain_label_count   = 0
+[OK] Same IoC/trace produced both RF and MBK analytical signals.
 ```
 
-Para `192.168.x.x`:
+### 5. Persistencia y Kafka
 
-```text
-ipv4_is_rfc1918      = 1
-ipv4_is_documentation= 0
-domain_label_count   = 0
+```powershell
+python soclab.py cluster-peek
+python soclab.py kafka-peek --topic soc.ml.clustered --tail 3
 ```
 
-## Feature schema 0.4.1
+## Evidencia académica
 
-El vector contiene 28 características:
+- Baseline validada: `docs/evidence/MVP-0.4.1-validated-2026-11-07.md`.
+- Plantilla nueva: `docs/evidence/MVP-0.5-evidence-template.md`.
+- Decisión técnica: `docs/adr/ADR-0008-mini-batch-kmeans-engineering-seed.md`.
+- Contrato: `docs/contracts/ml-clustered-v0.5.schema.json`.
 
-```text
-type_ipv4
-type_ipv6
-type_domain
-type_url
-length
-entropy
-digit_ratio
-alpha_ratio
-special_ratio
-dot_count
-hyphen_count
-slash_count
-question_count
-colon_count
-percent_count
-unique_char_ratio
-ipv4_octet_mean
-ipv4_octet_std
-ipv4_is_rfc1918
-ipv4_is_global
-ipv4_is_documentation
-ipv4_is_loopback
-ipv4_is_multicast
-domain_label_count
-url_path_depth
-url_query_param_count
-rule_level
-observation_count
-```
+## Importante para la tesis
 
-Las características que no corresponden al tipo de IoC se expresan como 0. Esto facilita interpretación y permite que RF y el futuro MBK consuman el mismo contrato base.
+No usar como resultados científicos:
 
-## Dataset semilla
+- `engineering_silhouette` del seed;
+- `cluster_id` como significado semántico fijo;
+- `anomaly_signal` como probabilidad de ataque;
+- latencias individuales como p95 final.
 
-El dataset de ingeniería continúa siendo sintético y determinista. Para evitar que las nuevas categorías de dirección funcionen como un proxy trivial de etiqueta, los ejemplos IPv4 de ambas clases mezclan rangos RFC1918 y TEST-NET.
-
-Esto **no convierte el dataset en evidencia científica**. Solo evita una asociación artificial innecesaria durante pruebas de integración.
-
-## Evidencia
-
-- Validación del MVP anterior: `docs/evidence/MVP-0.4-validated-2026-11-06.md`.
-- Plantilla de esta versión: `docs/evidence/MVP-0.4.1-evidence-template.md`.
-- Decisión arquitectónica: `docs/adr/ADR-0007-feature-semantics-hardening.md`.
+La validación científica de MBK se realizará después con el corpus experimental definido, cálculo formal de Silhouette/estabilidad y comparación reproducible.
 
 ## Siguiente incremento
 
-MVP 0.5 incorporará Mini-Batch K-Means consumiendo **el mismo feature schema 0.4.1**, con artefacto versionado, cluster, distancia al centroide y señal normalizada complementaria al Random Forest.
+MVP 0.6 fusionará:
+
+```text
+Wazuh rule level
++ RF malicious_probability
++ MBK anomaly_signal
++ vigencia / contexto del IoC
+-> priority_score + LOW/MEDIUM/HIGH/CRITICAL
+```

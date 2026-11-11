@@ -12,11 +12,11 @@ Kafka -> normalizador -> PostgreSQL + `soc.ioc.normalized`; ciclo de vida e idem
 ## MVP 0.4 — VALIDADO
 Feature pipeline versionado + Random Forest + `ml_models` + `ml_results` + `soc.ml.scored` + prueba E2E.
 
-## MVP 0.4.1 — ESTE ZIP
-Endurecimiento semántico del feature schema: RFC1918/documentación/global/loopback/multicast explícitos y labels de dominio restringidos a domain/URL.
+## MVP 0.4.1 — VALIDADO
+Feature schema `0.4.1` endurecido semánticamente y RF `rf-0.1.1-engineering-seed` validado E2E.
 
-## MVP 0.5
-Mini-Batch K-Means como señal complementaria de clustering/anomalía, artefacto versionado y persistencia.
+## MVP 0.5 — ESTE ZIP
+Mini-Batch K-Means en paralelo con RF, usando el mismo feature schema 0.4.1; cluster, distancia al centroide, señal normalizada, persistencia y `soc.ml.clustered`.
 
 ## MVP 0.6
 Motor de prioridad: severidad Wazuh + probabilidad RF + señal MBK + vigencia/contexto.
