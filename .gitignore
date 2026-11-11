@@ -1,0 +1,40 @@
+# Vendor code is fetched reproducibly by soclab.py
+vendor/wazuh-docker/
+
+# Runtime / lab data
+lab/logs/*.log
+!lab/logs/.gitkeep
+*.pid
+*.tmp
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# MVP 0.2 runtime state
+infra/platform/.env.runtime
+services/**/__pycache__/
+services/**/*.pyc
+
+# Optional Shuffle local runtime secrets/state
+infra/shuffle/.env.runtime
+infra/shuffle/data/apps/*
+!infra/shuffle/data/apps/.gitkeep
+infra/shuffle/data/files/*
+!infra/shuffle/data/files/.gitkeep
+
+# Research source data may contain historical operational intelligence; keep raw inputs local
+/data/research/input/*
+!/data/research/input/README.md
+
+# Reconstruction security overlays — never version runtime secrets or research datasets
+infra/platform/pin.env
+/data/research/generated/*.csv
+/docs/experiment/*.xlsx
