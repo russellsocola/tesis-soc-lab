@@ -303,3 +303,18 @@ normalizer / IoC extractor
 ```
 
 MVP 0.3 will introduce the first persistent project database, the IoC observation/freshness model, TTL/validity fields and a basic read API for downstream frontend work.
+
+## MVP 0.2.1 hotfix
+
+If you tested MVP 0.2 and saw `soclab-ingest-bridge` in `Restarting (1)`, upgrade to 0.2.1. The original bridge passed the Kafka 2.x configuration name `api_version_auto_timeout_ms` to `kafka-python` 3.x; that option was removed in 3.x and replaced by `bootstrap_timeout_ms`.
+
+If `python soclab.py status` shows Wazuh or the lab agent as `Paused`, unpause those containers before running `kafka-test`; otherwise the synthetic log can be written on the Windows host but the Wazuh agent cannot read/process it.
+
+### Recovery command for paused Wazuh containers
+
+```powershell
+python soclab.py resume
+python soclab.py status
+```
+
+`resume` only unpauses containers belonging to the `soclab-wazuh` and `soclab-agent` Compose projects; it does not recreate containers or delete data.

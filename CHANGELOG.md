@@ -18,3 +18,14 @@
 - Laboratory Wazuh agent.
 - Controlled synthetic SSH failure source.
 - Baseline architecture/evidence documentation.
+
+## 0.2.1 - 2026-11-02
+
+Hotfix after first Windows/Docker Desktop integration test.
+
+- Fixed ingest bridge crash loop with `kafka-python` 3.x: replaced removed `api_version_auto_timeout_ms` with `bootstrap_timeout_ms`.
+- Added pipeline preflight to `kafka-test` so paused Wazuh/agent containers are detected before the 60-second wait.
+- `kafka-up` now verifies that the ingest bridge remains running and prints its recent logs on failure.
+- No schema, topic, retention, or Wazuh version changes.
+- Added `python soclab.py resume` to unpause Wazuh central and lab-agent containers safely.
+- `status` now warns when paused Wazuh containers or an unstable bridge are detected.

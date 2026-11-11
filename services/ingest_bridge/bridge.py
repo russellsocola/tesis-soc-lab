@@ -39,7 +39,7 @@ def connect_producer() -> KafkaProducer:
                 acks="all",
                 retries=8,
                 request_timeout_ms=15000,
-                api_version_auto_timeout_ms=10000,
+                bootstrap_timeout_ms=10000,
             )
             LOG.info("connected_to_kafka bootstrap=%s", BOOTSTRAP)
             return producer

@@ -134,6 +134,40 @@ def print_project_status(project: str, title: str) -> None:
     print(cp.stdout.strip() or "No containers found.")
 
 
+
+
+def container_state(name: str) -> str:
+    cp = run_capture(["docker", "inspect", "-f", "{{.State.Status}}", name], check=False)
+    return cp.stdout.strip() if cp.returncode == 0 else "missing"
+
+
+def project_paused_containers(project: str) -> list[str]:
+    cp = run_capture(
+        [
+            "docker", "ps", "-a",
+            "--filter", f"label=com.docker.compose.project={project}",
+            "--filter", "status=paused",
+            "--format", "{{.Names}}",
+        ],
+        check=False,
+    )
+    return [x.strip() for x in cp.stdout.splitlines() if x.strip()]
+
+
+def preflight_pipeline() -> list[str]:
+    problems: list[str] = []
+    for project, label in ((WAZUH_PROJECT, "Wazuh central"), (AGENT_PROJECT, "Wazuh agent")):
+        paused = project_paused_containers(project)
+        if paused:
+            problems.append(f"{label} has paused containers: {', '.join(paused)}")
+    state = container_state(BRIDGE_CONTAINER)
+    if state != "running":
+        problems.append(f"Ingest bridge state is {state!r}; expected 'running'.")
+    kstate = container_state(KAFKA_CONTAINER)
+    if kstate != "running":
+        problems.append(f"Kafka state is {kstate!r}; expected 'running'.")
+    return problems
+
 def doctor(_: argparse.Namespace) -> int:
     print("SOC Lab doctor — MVP 0.2")
     print(f"OS: {platform.platform()}")
@@ -458,7 +492,24 @@ def kafka_up(_: argparse.Namespace) -> int:
 
     create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
     create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
+
+    print("Waiting for ingest bridge...")
+    deadline = time.time() + 30
+    bridge_ok = False
+    while time.time() < deadline:
+        if container_state(BRIDGE_CONTAINER) == "running":
+            time.sleep(2)
+            if container_state(BRIDGE_CONTAINER) == "running":
+                bridge_ok = True
+                break
+        time.sleep(2)
+    if not bridge_ok:
+        print("[ERROR] Ingest bridge did not remain running. Recent logs:")
+        run(["docker", "logs", "--tail", "80", BRIDGE_CONTAINER], check=False)
+        return 1
+
     print(f"[OK] Kafka ready: localhost:9092 ({KAFKA_IMAGE})")
+    print("[OK] Ingest bridge is running")
     print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
     print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
     print("Bridge starts at the current end of Wazuh alerts.json on first execution, avoiding historical flood.")
@@ -539,6 +590,14 @@ def kafka_peek(args: argparse.Namespace) -> int:
 def kafka_test(_: argparse.Namespace) -> int:
     if not docker_project_containers(PLATFORM_PROJECT):
         raise SystemExit("Platform stack is not running. Run `python soclab.py kafka-up` first.")
+    problems = preflight_pipeline()
+    if problems:
+        print("[FAIL] Pipeline preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("\nIf Wazuh/agent containers are paused, unpause them before retrying.")
+        print("Then run `python soclab.py status` and `python soclab.py bridge-logs`.")
+        return 2
     marker = f"soclabtest-{uuid.uuid4().hex[:8]}"
     path, line = append_synthetic_event(username=marker)
     print("Generated unique end-to-end test event:")
@@ -593,10 +652,35 @@ def kafka_down(_: argparse.Namespace) -> int:
     return 0
 
 
+def resume(_: argparse.Namespace) -> int:
+    resumed = 0
+    for project, title in ((WAZUH_PROJECT, "Wazuh central"), (AGENT_PROJECT, "Wazuh lab agent")):
+        paused = project_paused_containers(project)
+        if not paused:
+            print(f"[OK] {title}: no paused containers")
+            continue
+        print(f"Resuming {title}: {', '.join(paused)}")
+        for name in paused:
+            cp = run_capture(["docker", "unpause", name], check=False)
+            if cp.returncode == 0:
+                resumed += 1
+                print(f"[OK] resumed {name}")
+            else:
+                print(f"[WARN] could not resume {name}: {cp.stdout.strip()}")
+    if resumed:
+        print(f"[OK] Resumed {resumed} container(s).")
+    return 0
+
+
 def status(_: argparse.Namespace) -> int:
     print_project_status(WAZUH_PROJECT, "Wazuh central")
     print_project_status(AGENT_PROJECT, "Wazuh lab agent")
     print_project_status(PLATFORM_PROJECT, "Kafka + ingest bridge")
+    paused = project_paused_containers(WAZUH_PROJECT) + project_paused_containers(AGENT_PROJECT)
+    if paused:
+        print("\n[WARN] Paused Wazuh containers detected. Run `python soclab.py resume` before end-to-end tests.")
+    if container_state(BRIDGE_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] Ingest bridge is not stable. Run `python soclab.py bridge-logs`.")
     return 0
 
 
@@ -657,7 +741,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2.1")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -666,6 +750,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("agent", help="Patch/start the Wazuh lab agent").set_defaults(func=agent)
     sub.add_parser("generate", help="Append a controlled synthetic SSH failure log").set_defaults(func=generate)
     sub.add_parser("status", help="Show Wazuh, agent and platform container status").set_defaults(func=status)
+    sub.add_parser("resume", help="Unpause Wazuh central and lab-agent containers").set_defaults(func=resume)
 
     lp = sub.add_parser("logs", help="Show central Wazuh compose logs")
     lp.add_argument("service", nargs="?", help="Optional compose service name")
