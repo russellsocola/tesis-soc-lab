@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://soclab.local/schemas/ioc-normalized-v0.3.schema.json",
+  "title": "SOC Lab normalized IoC envelope v0.3",
+  "type": "object",
+  "required": ["schema_version", "message_id", "trace_id", "wazuh_event_id", "observed_at", "ioc", "provenance"],
+  "properties": {
+    "schema_version": {"const": "0.3.0"},
+    "message_id": {"type": "string", "format": "uuid"},
+    "trace_id": {"type": "string", "format": "uuid"},
+    "wazuh_event_id": {"type": "string"},
+    "observed_at": {"type": "string"},
+    "ioc": {
+      "type": "object",
+      "required": ["ioc_id", "type", "normalized_value", "fingerprint", "first_seen", "last_seen", "valid_until", "status", "observation_count"],
+      "properties": {
+        "ioc_id": {"type": "string", "format": "uuid"},
+        "type": {"enum": ["ipv4", "ipv6", "domain", "url"]},
+        "original_value": {"type": "string"},
+        "normalized_value": {"type": "string"},
+        "fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "first_seen": {"type": "string"},
+        "last_seen": {"type": "string"},
+        "valid_until": {"type": "string"},
+        "status": {"enum": ["ACTIVE", "WATCH", "EXPIRED", "REVOKED", "WHITELISTED"]},
+        "confidence": {"type": ["number", "null"]},
+        "observation_count": {"type": "integer", "minimum": 1}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["source", "extraction_method"]
+    }
+  }
+}

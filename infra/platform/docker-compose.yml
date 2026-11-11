@@ -53,9 +53,54 @@ services:
       kafka:
         condition: service_healthy
 
+  postgres:
+    profiles: ["data"]
+    image: ${POSTGRES_IMAGE:-postgres:17.11}
+    container_name: soclab-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-soclab}
+      POSTGRES_USER: ${POSTGRES_USER:-soclab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-soclab_dev_only}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soclab} -d ${POSTGRES_DB:-soclab}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  normalizer:
+    profiles: ["data"]
+    build:
+      context: ../../services/normalizer
+      args:
+        KAFKA_PYTHON_VERSION: ${KAFKA_PYTHON_VERSION:-3.0.12}
+        PSYCOPG_VERSION: ${PSYCOPG_VERSION:-3.3.6}
+    container_name: soclab-normalizer
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_INPUT_TOPIC: soc.alerts.raw
+      KAFKA_OUTPUT_TOPIC: soc.ioc.normalized
+      KAFKA_GROUP_ID: soclab-normalizer-v0.3
+      DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
+      IOC_TTL_HOURS: ${IOC_TTL_HOURS:-24}
+      LOG_LEVEL: INFO
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
 volumes:
   kafka_data:
   bridge_state:
+  postgres_data:
   wazuh_logs:
     external: true
     name: ${WAZUH_LOGS_VOLUME}

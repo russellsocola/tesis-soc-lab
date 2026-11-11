@@ -1,342 +1,319 @@
-# tesis-soc-lab — MVP 0.2
+# tesis-soc-lab — MVP 0.3
 
-**Wazuh alert export to Apache Kafka for the SIEM/SOAR/UEBA thesis sandbox.**
+**Normalización y persistencia trazable de IoCs sobre el sandbox Wazuh + Kafka.**
 
-MVP 0.2 is cumulative: it keeps the Wazuh laboratory from MVP 0.1 and adds an internal Kafka event bus plus a project-owned read-only ingest bridge.
+MVP 0.3 es acumulativo sobre MVP 0.2.3. Conserva Wazuh, el agente, Kafka y el bridge ya validados, y agrega:
 
-## Hotfix 0.2.3
+- PostgreSQL como estado operacional del prototipo;
+- un servicio `normalizer` consumidor de `soc.alerts.raw`;
+- extracción inicial de IPv4, dominios y URLs;
+- normalización/deduplicación determinista de IoCs;
+- historial de observaciones por evento/traza;
+- tópico `soc.ioc.normalized`;
+- vigencia local (`first_seen`, `last_seen`, `valid_until`, `status`);
+- prueba E2E `ioc-test` que demuestra **1 IoC + 2 observaciones** para la misma IP.
 
-`kafka-python` 3.x removed the legacy `NoBrokersAvailable` exception. MVP 0.2.3 updates the bridge to the supported error hierarchy and strengthens startup health checks so a restart loop is not reported as healthy. Existing Wazuh/Kafka volumes are reused.
-
-
-## What is proven in this increment
+## Arquitectura alcanzada
 
 ```text
 controlled log
     |
     v
-Wazuh Agent
-    |
-    v
-Wazuh Manager -> rules / L1 correlation -> Wazuh Dashboard
-    |
-    v
-alerts.json
-    |
-    v
-SOC Lab ingest bridge
-    |
-    v
-Kafka: soc.alerts.raw
+Wazuh Agent -> Wazuh Manager -> rules/L1 correlation
+                                   |
+                                   v
+                              alerts.json
+                                   |
+                                   v
+                            ingest bridge
+                                   |
+                                   v
+                         Kafka: soc.alerts.raw
+                                   |
+                                   v
+                              normalizer
+                              /        \
+                             v          v
+                       PostgreSQL   Kafka: soc.ioc.normalized
 ```
 
-Kafka remains **after** Wazuh. It is not inserted between Wazuh agents and the manager.
+## Baseline preservada
 
-## Versions pinned by this ZIP
-
-- Wazuh Docker: **4.14.9**
-- Apache Kafka JVM image: **4.3.2**
-- `kafka-python`: **3.0.12**
-
-## If MVP 0.1 is already running
-
-You do **not** need to destroy it.
-
-Extract MVP 0.2 to a new folder and run:
-
-```powershell
-python soclab.py doctor
-python soclab.py kafka-up
-python soclab.py kafka-test
-```
-
-`kafka-up` discovers the Docker volume containing the running Wazuh `alerts.json`. `generate` and `kafka-test` also try to reuse the host log directory mounted by the already-running `soclab-agent` project, so the new ZIP can coexist with your existing MVP 0.1 folder.
-
-If automatic reuse of the old agent bind mount is not possible on a particular Docker Desktop installation, bootstrap/start the agent from the new folder once:
-
-```powershell
-python soclab.py bootstrap
-python soclab.py agent
-```
-
-The central Wazuh stack can stay running.
-
-## Fresh installation
-
-For a fresh machine:
+MVP 0.2.3 quedó validado localmente el **2026-11-04** con una prueba E2E exitosa:
 
 ```text
+Wazuh event_id: 1793844921.14640
+rule: 5710 / sshd: Attempt to login using a non-existent user
+agent: 001 / wazuh-agent-ce8bab3a0cd1
+topic: soc.alerts.raw
+```
+
+Ver `docs/evidence/MVP-0.2-validated-2026-11-04.md`.
+
+## Versiones fijadas
+
+- Wazuh Docker: **4.14.9**
+- Apache Kafka: **4.3.2**
+- `kafka-python`: **3.0.12**
+- PostgreSQL: **17.11**
+- Psycopg: **3.3.6**
+
+PostgreSQL se expone solo en loopback para el laboratorio: `127.0.0.1:5433`.
+
+## Si MVP 0.2.3 ya está ejecutándose
+
+No borres Wazuh, Kafka, el agente, topics ni volúmenes.
+
+Extrae este ZIP en una carpeta nueva y ejecuta:
+
+```powershell
+python soclab.py status
+python soclab.py platform-up
+python soclab.py status
+python soclab.py normalizer-logs
+python soclab.py ioc-test
+```
+
+`platform-up` reutiliza el proyecto Docker `soclab-platform`, preserva el volumen Kafka existente y agrega PostgreSQL + normalizer mediante el perfil Compose `data`.
+
+## Instalación desde cero
+
+```powershell
 python soclab.py doctor
 python soclab.py bootstrap
 python soclab.py up
 python soclab.py agent
 python soclab.py generate
-python soclab.py kafka-up
-python soclab.py kafka-test
+python soclab.py platform-up
+python soclab.py ioc-test
 ```
 
-### Wazuh dashboard
+## Comandos de MVP 0.3
+
+### Levantar el stack acumulativo
+
+```powershell
+python soclab.py platform-up
+```
+
+El comando:
+
+1. descubre el volumen de alertas de Wazuh;
+2. recupera contenedores pausados de Docker Desktop;
+3. mantiene/levanta Kafka + ingest bridge;
+4. crea/levanta PostgreSQL;
+5. inicializa el esquema SQL la primera vez que se crea `postgres_data`;
+6. crea/levanta el normalizador;
+7. garantiza los topics:
+   - `soc.alerts.raw` — 72 h;
+   - `soc.ioc.normalized` — 7 días;
+   - `soc.dlq` — 7 días;
+8. comprueba estabilidad de bridge y normalizer.
+
+### Prueba E2E de IoC
+
+```powershell
+python soclab.py ioc-test
+```
+
+La prueba usa la dirección reservada de documentación `203.0.113.10` y genera **dos eventos Wazuh distintos**. El criterio de aceptación es:
 
 ```text
-https://localhost
+IoC rows for 203.0.113.10: 1
+Observations added: 2
+[OK] End-to-end IoC persistence verified.
 ```
 
-Pinned upstream lab defaults:
+Esto demuestra que múltiples apariciones del mismo indicador no generan duplicados de la entidad IoC, pero sí preservan observaciones independientes y trazables.
+
+### Ver IoCs recientes
+
+```powershell
+python soclab.py db-peek
+```
+
+Muestra:
 
 ```text
-admin / SecretPassword
+type | value | status | first_seen | last_seen | valid_until | observations
 ```
 
-Use these only inside the isolated sandbox.
-
-## MVP 0.2 commands
-
-### Start Kafka + bridge
+### Contadores de persistencia
 
 ```powershell
-python soclab.py kafka-up
+python soclab.py db-counts
 ```
 
-The command:
-
-1. discovers the Wazuh Docker volume that contains `/var/ossec/logs`;
-2. creates the runtime Compose environment;
-3. starts `apache/kafka:4.3.2` in single-node KRaft mode;
-4. builds/starts `soclab-ingest-bridge`;
-5. creates `soc.alerts.raw` with 72-hour retention;
-6. creates `soc.dlq` with 7-day retention.
-
-### End-to-end acceptance test
+### Logs del normalizador
 
 ```powershell
-python soclab.py kafka-test
+python soclab.py normalizer-logs --tail 150
 ```
 
-A unique SSH-failure marker is appended to the laboratory log. The CLI waits until the corresponding Wazuh alert is observed in `soc.alerts.raw` and prints:
-
-- `trace_id`;
-- original Wazuh `event_id`;
-- rule ID and description;
-- agent ID/name;
-- Kafka topic.
-
-A successful result is the acceptance evidence for MVP 0.2.
-
-### Inspect Kafka records
+### Logs PostgreSQL
 
 ```powershell
-python soclab.py kafka-peek --tail 3
+python soclab.py postgres-logs --tail 150
 ```
 
-### Inspect topics
+### Ver tópico normalizado
 
 ```powershell
-python soclab.py kafka-topics
+python soclab.py kafka-peek --topic soc.ioc.normalized --tail 5
 ```
 
-### Inspect bridge logs
+### Aplicar expiración manualmente
 
 ```powershell
-python soclab.py bridge-logs --tail 100
+python soclab.py ioc-expire
 ```
 
-A healthy bridge will produce log lines similar to:
+El normalizador también revisa la expiración periódicamente.
+
+## Modelo de persistencia
+
+### `soc_events`
+
+Conserva la evidencia operacional mínima del evento Wazuh procesado y su `trace_id`.
+
+### `iocs`
+
+Una fila por `(ioc_type, normalized_value)`:
+
+- `ioc_id` — UUIDv5 determinista;
+- `fingerprint` — SHA-256 de `tipo:valor_normalizado`;
+- `first_seen`;
+- `last_seen`;
+- `valid_from`;
+- `valid_until`;
+- `confidence` — `NULL` en MVP 0.3;
+- `status` — `ACTIVE`, `WATCH`, `EXPIRED`, `REVOKED`, `WHITELISTED`.
+
+### `ioc_observations`
+
+Una fila por `(ioc_id, trace_id)`, manteniendo la procedencia exacta del evento.
+
+## Semántica importante
+
+`ACTIVE` **no significa que el indicador esté confirmado como malicioso**. En MVP 0.3 solo significa que el indicador fue observado recientemente dentro del sandbox y todavía no venció su vigencia local.
+
+Asimismo, `confidence` queda `NULL`: el normalizador no inventa reputación ni probabilidad de amenaza. Esa señal será añadida después por enriquecimiento/ML.
+
+## Vigencia / TTL
+
+El sandbox utiliza inicialmente:
 
 ```text
-published topic=soc.alerts.raw trace_id=... wazuh_event_id=... rule_id=... level=... agent_id=001
+IOC_TTL_HOURS=24
 ```
 
-### Container status
+Una nueva observación del mismo IoC actualiza `last_seen` y extiende `valid_until`. Al superar `valid_until`, el IoC puede pasar a `EXPIRED`, pero **sus observaciones históricas permanecen almacenadas**.
 
-```powershell
-python soclab.py status
-```
+El TTL de 24 h es una decisión de ingeniería del laboratorio para demostrar el ciclo de vida. No representa una política institucional ni una regla universal de reputación de IPs.
 
-This now reports three Compose projects:
+## Contrato Kafka normalizado
 
-- `soclab-wazuh`
-- `soclab-agent`
-- `soclab-platform`
-
-### Stop only the new platform layer
-
-```powershell
-python soclab.py kafka-down
-```
-
-This preserves Kafka/bridge volumes.
-
-## Bridge behavior
-
-The bridge mounts the Wazuh logs Docker volume **read-only** and follows:
+Ver:
 
 ```text
-/var/ossec/logs/alerts/alerts.json
+docs/contracts/ioc-normalized-v0.3.schema.json
+docs/contracts/ioc-normalized-v0.3.example.json
 ```
 
-On its first start it seeks to the current end of the file. This prevents old Wazuh alerts from flooding the new topic. It persists its byte offset in a separate project-owned Docker volume and resumes from that position after restart.
-
-If Wazuh rotates/truncates the alert file, the bridge detects the change and follows the current file.
-
-## Event contract
-
-The Kafka record is not an arbitrary copy. MVP 0.2 introduces a project-owned contract:
+Campos principales:
 
 ```text
-docs/contracts/event-envelope-v0.2.schema.json
-```
-
-Important fields:
-
-```text
-schema_version
+message_id
 trace_id
-event_id
-source
+wazuh_event_id
 observed_at
-published_at
-agent
-rule
-data
-full_log
-raw
+ioc.ioc_id
+ioc.type
+ioc.normalized_value
+ioc.fingerprint
+ioc.first_seen
+ioc.last_seen
+ioc.valid_until
+ioc.status
+ioc.observation_count
+provenance
 ```
 
-`trace_id` is deterministic for a given Wazuh alert and will become the correlation key for the normalizer, ML, priority and SOAR increments.
+`message_id`, `ioc_id` y `observation_id` se generan de forma determinista para facilitar reintentos e idempotencia.
 
-For this early laboratory increment the original Wazuh record is preserved in `raw`. In later increments we can separate compact operational records from long-term evidence to reduce message size.
-
-## Retention decisions
-
-| Topic | Retention |
-|---|---:|
-| `soc.alerts.raw` | 72 hours |
-| `soc.dlq` | 7 days |
-
-These are sandbox engineering defaults, not sector-defense requirements or measured thesis results.
-
-## Local tests included
-
-The event-envelope builder can be tested without Docker/Kafka:
+## Pruebas locales sin Docker
 
 ```powershell
 python soclab.py test-bridge
+python soclab.py test-normalizer
 ```
 
-## Thesis evidence
+## Evidencias para la tesis
 
-After a successful test complete:
+Completa:
 
 ```text
-docs/evidence/MVP-0.2-evidence-template.md
+docs/evidence/MVP-0.3-evidence-template.md
 ```
 
-Save at minimum:
+Guarda al menos:
 
-1. Wazuh agent active screenshot;
-2. Wazuh event or Threat Hunting result for the unique marker;
-3. `python soclab.py status` output;
-4. `python soclab.py kafka-topics` output;
-5. successful `python soclab.py kafka-test` output;
-6. bridge log showing the matching `trace_id`.
+1. `python soclab.py status`;
+2. `python soclab.py kafka-topics`;
+3. `python soclab.py normalizer-logs`;
+4. `python soclab.py ioc-test` exitoso;
+5. `python soclab.py db-peek`;
+6. opcionalmente el mensaje de `soc.ioc.normalized`.
 
 ## Troubleshooting
 
-### `Could not discover the Wazuh logs Docker volume`
-
-Confirm the central MVP 0.1 Wazuh stack is still running:
+### PostgreSQL no queda healthy
 
 ```powershell
+python soclab.py postgres-logs --tail 200
+```
+
+Si el puerto 5433 está ocupado, cambia `POSTGRES_HOST_PORT` en `infra/platform/pin.env` **antes de la primera ejecución**.
+
+### Normalizer entra en restart loop
+
+```powershell
+python soclab.py normalizer-logs --tail 200
 python soclab.py status
 ```
 
-The original stack must use Compose project `soclab-wazuh`, which is the default generated by MVP 0.1.
+Confirma que Kafka y PostgreSQL estén `healthy`.
 
-### Kafka does not become healthy
-
-```powershell
-python soclab.py kafka-logs kafka --tail 200
-```
-
-Also verify port `9092` is not occupied by another broker.
-
-### Bridge is running but no messages arrive
-
-Run:
+### `ioc-test` encuentra el evento en Kafka pero no en PostgreSQL
 
 ```powershell
-python soclab.py bridge-logs --tail 200
-python soclab.py generate
+python soclab.py normalizer-logs --tail 200
+python soclab.py kafka-peek --topic soc.alerts.raw --tail 5
 ```
 
-Then first confirm the new event appears in Wazuh. The bridge only receives Wazuh **alerts**, not every raw line; Wazuh must decode/match the log and write it to `alerts.json`.
-
-### `kafka-test` generates an event but Wazuh never sees it
-
-If you extracted MVP 0.2 into a separate folder and Docker Desktop does not expose the old bind-mount source path to Python, reattach the agent to the new project folder:
+### Quiero detener todo sin borrar datos
 
 ```powershell
-python soclab.py bootstrap
-python soclab.py agent
+python soclab.py down
 ```
 
-Then retry.
+No uses `reset --yes` salvo que realmente quieras eliminar los volúmenes propios del laboratorio.
 
-## What MVP 0.2 intentionally does not contain
+## Siguiente incremento — MVP 0.4
 
-- PostgreSQL;
-- IoC extraction/normalization;
-- Random Forest;
-- Mini-Batch K-Means;
-- priority score;
-- thesis frontend;
-- Shuffle SOAR.
-
-Those components are introduced incrementally after this event-distribution path is proven.
-
-## Next increment — MVP 0.3
+Una vez validado MVP 0.3, `soc.ioc.normalized` será la entrada estable del servicio analítico supervisado:
 
 ```text
-soc.alerts.raw
-      |
-      v
-normalizer / IoC extractor
-      |
-      +--> PostgreSQL operational state
-      |
-      +--> soc.ioc.normalized
-```
-
-MVP 0.3 will introduce the first persistent project database, the IoC observation/freshness model, TTL/validity fields and a basic read API for downstream frontend work.
-
-## MVP 0.2.1 hotfix
-
-If you tested MVP 0.2 and saw `soclab-ingest-bridge` in `Restarting (1)`, upgrade to 0.2.1. The original bridge passed the Kafka 2.x configuration name `api_version_auto_timeout_ms` to `kafka-python` 3.x; that option was removed in 3.x and replaced by `bootstrap_timeout_ms`.
-
-If `python soclab.py status` shows Wazuh or the lab agent as `Paused`, unpause those containers before running `kafka-test`; otherwise the synthetic log can be written on the Windows host but the Wazuh agent cannot read/process it.
-
-### Recovery command for paused Wazuh containers
-
-```powershell
-python soclab.py resume
-python soclab.py status
-```
-
-`resume` only unpauses containers belonging to the `soclab-wazuh` and `soclab-agent` Compose projects; it does not recreate containers or delete data.
-
-
-## MVP 0.2.3 pause-state recovery
-
-Docker Desktop can leave Compose containers in the `Paused` state after a host or Docker Desktop pause. A paused Kafka container cannot be started by `docker compose up`; Docker returns `cannot start a paused container, try unpause instead`.
-
-Version 0.2.2 handles this automatically. `python soclab.py kafka-up` first unpauses any paused `soclab-platform` containers and then rebuilds/reconciles the platform stack. `python soclab.py resume` can also be used explicitly and now covers Wazuh, the laboratory agent, Kafka, and the ingest bridge. No volumes are deleted.
-
-Recommended recovery sequence:
-
-```powershell
-python soclab.py status
-python soclab.py kafka-up
-python soclab.py status
-python soclab.py bridge-logs
-python soclab.py kafka-test
+soc.ioc.normalized
+       |
+       v
+feature pipeline
+       |
+       v
+Random Forest
+       |
+       +--> class / probability / model_version / latency
+       |
+       v
+soc.ml.scored
 ```

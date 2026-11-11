@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.3.0",
+  "message_id": "f835cf7e-e982-50dc-84af-847b3fac1e9b",
+  "trace_id": "010b19ba-540d-51fe-854c-4e6c79db210a",
+  "wazuh_event_id": "1793844921.14640",
+  "observed_at": "2026-11-05T02:15:21Z",
+  "ioc": {
+    "ioc_id": "ae1b92e9-e930-56cf-b70c-dd817ba45e3e",
+    "type": "ipv4",
+    "original_value": "203.0.113.10",
+    "normalized_value": "203.0.113.10",
+    "fingerprint": "<sha256>",
+    "first_seen": "2026-11-05T02:15:21Z",
+    "last_seen": "2026-11-05T02:15:21Z",
+    "valid_until": "2026-11-06T02:15:21Z",
+    "status": "ACTIVE",
+    "confidence": null,
+    "observation_count": 1
+  },
+  "provenance": {
+    "source": "wazuh",
+    "agent_id": "001",
+    "rule_id": "5710",
+    "extraction_method": "structured:data.srcip"
+  }
+}

@@ -1,9 +1,11 @@
 # Third-party components
 
-This ZIP contains only project-owned source/configuration and references to third-party components.
+Este ZIP contiene código/configuración propia del proyecto y referencias a componentes de terceros.
 
-- Wazuh Docker is fetched from the official Wazuh repository at the version pinned in `infra/wazuh/pin.env`.
-- Apache Kafka uses the official `apache/kafka` JVM Docker image pinned in `infra/platform/pin.env`.
-- The ingest bridge installs the Apache-2.0 `kafka-python` client at the pinned version in `infra/platform/pin.env`.
+- Wazuh Docker se obtiene del repositorio oficial de Wazuh en la versión fijada por `infra/wazuh/pin.env`.
+- Apache Kafka utiliza la imagen oficial `apache/kafka` fijada en `infra/platform/pin.env`.
+- PostgreSQL utiliza la imagen oficial `postgres` fijada en `infra/platform/pin.env`.
+- El ingest bridge y normalizer usan `kafka-python` en la versión fijada.
+- El normalizer usa Psycopg 3 (`psycopg[binary]`) en la versión fijada.
 
-Review the corresponding upstream licenses/notices before redistribution outside the academic sandbox.
+Revisar licencias/avisos upstream antes de redistribuir fuera del sandbox académico.

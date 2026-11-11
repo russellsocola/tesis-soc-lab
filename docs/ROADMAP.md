@@ -1,39 +1,47 @@
 # SOC Lab incremental roadmap
 
-## MVP 0.1 — DONE locally
+## MVP 0.1 — VALIDADO
 
-Wazuh single-node + laboratory agent + controlled synthetic SSH event.
+Wazuh single-node + agente de laboratorio + evento SSH sintético controlado.
 
-Acceptance evidence reported by the team on 2026-11-02: dashboard available and agent 001 active. Preserve screenshots in the project evidence repository.
+## MVP 0.2 — VALIDADO
 
-## MVP 0.2 — THIS ZIP
+Wazuh `alerts.json` -> ingest bridge read-only -> Kafka `soc.alerts.raw`, `trace_id`, DLQ, retención y prueba E2E. Validado localmente el 2026-11-04.
 
-Wazuh `alerts.json` -> read-only ingest bridge -> Apache Kafka `soc.alerts.raw`, deterministic trace IDs, DLQ, retention and end-to-end test.
+## MVP 0.3 — ESTE ZIP
 
-## MVP 0.3
+Kafka consumer -> normalizador -> PostgreSQL + `soc.ioc.normalized`.
 
-Kafka consumer -> event/IoC normalizer -> PostgreSQL operational state. Add IoC observation/freshness model and initial REST read API.
+Incluye:
+
+- extracción inicial IPv4/dominio/URL;
+- normalización;
+- fingerprint e IDs deterministas;
+- separación IoC/observación;
+- `first_seen`, `last_seen`, `valid_until`, estado;
+- TTL de laboratorio;
+- prueba E2E de deduplicación y trazabilidad.
 
 ## MVP 0.4
 
-Random Forest training/inference service with versioned feature pipeline and reproducible dataset manifest.
+Random Forest: dataset manifest, feature pipeline versionado, entrenamiento reproducible e inferencia sobre `soc.ioc.normalized`.
 
 ## MVP 0.5
 
-Mini-Batch K-Means complementary clustering/anomaly signal with separate model version and stability evidence.
+Mini-Batch K-Means como señal complementaria de clustering/anomalía, versión de modelo y evidencia de estabilidad.
 
 ## MVP 0.6
 
-Priority service fusing Wazuh severity, RF probability, MBK signal, IoC freshness and contextual evidence.
+Motor de prioridad que fusione severidad Wazuh, probabilidad RF, señal MBK, vigencia del IoC y contexto.
 
 ## MVP 0.7
 
-Analyst frontend + API for validate / false-positive / escalate / approve / reject decisions.
+API + frontend del analista para validar / falso positivo / escalar / aprobar / rechazar.
 
 ## MVP 0.8
 
-Shuffle SOAR integration with safe simulated actions and Human-in-the-Loop gate.
+Shuffle SOAR con acciones simuladas seguras y compuerta Human-in-the-Loop.
 
 ## MVP 0.9
 
-Instrumentation and reproducible baseline-vs-prototype experiments for latency, Accuracy/Macro-F1, FPR/FNR, MTTD and MTTR.
+Instrumentación y experimentos reproducibles de Accuracy/Macro-F1, FPR/FNR, latencia, MTTD y MTTR.

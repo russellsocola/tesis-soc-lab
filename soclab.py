@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.2.
+"""SOC Lab incremental bootstrap CLI — MVP 0.3.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
-MVP 0.2.2: Docker Desktop pause-state recovery for the platform stack.
+MVP 0.3.0: normalized IoCs -> PostgreSQL + Kafka.
 
-The helper intentionally keeps Wazuh as the L1 SIEM/correlation boundary. Kafka is
-added after Wazuh correlation and is not placed in front of agent ingestion.
+Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
+envelopes, while PostgreSQL stores operational state for the prototype.
 """
 from __future__ import annotations
 
@@ -60,9 +60,19 @@ AGENT_PROJECT = PIN.get("WAZUH_AGENT_PROJECT", "soclab-agent")
 PLATFORM_PROJECT = PLATFORM_PIN.get("PLATFORM_COMPOSE_PROJECT", "soclab-platform")
 KAFKA_IMAGE = PLATFORM_PIN.get("KAFKA_IMAGE", "apache/kafka:4.3.2")
 KAFKA_PYTHON_VERSION = PLATFORM_PIN.get("KAFKA_PYTHON_VERSION", "3.0.12")
+POSTGRES_IMAGE = PLATFORM_PIN.get("POSTGRES_IMAGE", "postgres:17.11")
+PSYCOPG_VERSION = PLATFORM_PIN.get("PSYCOPG_VERSION", "3.3.6")
+POSTGRES_DB = PLATFORM_PIN.get("POSTGRES_DB", "soclab")
+POSTGRES_USER = PLATFORM_PIN.get("POSTGRES_USER", "soclab")
+POSTGRES_PASSWORD = PLATFORM_PIN.get("POSTGRES_PASSWORD", "soclab_dev_only")
+POSTGRES_HOST_PORT = PLATFORM_PIN.get("POSTGRES_HOST_PORT", "5433")
+IOC_TTL_HOURS = PLATFORM_PIN.get("IOC_TTL_HOURS", "24")
 KAFKA_CONTAINER = "soclab-kafka"
 BRIDGE_CONTAINER = "soclab-ingest-bridge"
+POSTGRES_CONTAINER = "soclab-postgres"
+NORMALIZER_CONTAINER = "soclab-normalizer"
 RAW_TOPIC = "soc.alerts.raw"
+NORMALIZED_TOPIC = "soc.ioc.normalized"
 DLQ_TOPIC = "soc.dlq"
 
 
@@ -218,11 +228,12 @@ def preflight_pipeline() -> list[str]:
     return problems
 
 def doctor(_: argparse.Namespace) -> int:
-    print("SOC Lab doctor — MVP 0.2.3")
+    print("SOC Lab doctor — MVP 0.3.0")
     print(f"OS: {platform.platform()}")
     print(f"Python: {sys.version.split()[0]}")
     print(f"Pinned Wazuh: {VERSION}")
     print(f"Pinned Kafka: {KAFKA_IMAGE}")
+    print(f"Pinned PostgreSQL: {POSTGRES_IMAGE}")
     failures = 0
 
     for name in ("git", "docker"):
@@ -242,7 +253,7 @@ def doctor(_: argparse.Namespace) -> int:
             print("[FAIL] Docker daemon is not reachable. Start Docker Engine/Desktop.")
             failures += 1
 
-    required_ports = [443, 1514, 1515, 55000, 9200, 9092]
+    required_ports = [443, 1514, 1515, 55000, 9200, 9092, int(POSTGRES_HOST_PORT)]
     busy = [p for p in required_ports if not port_free(p)]
     if busy:
         print(f"[WARN] Ports already in use: {busy}. This is expected for an already-running lab.")
@@ -477,6 +488,13 @@ def write_platform_runtime_env(wazuh_logs_volume: str) -> None:
                 f"WAZUH_LOGS_VOLUME={wazuh_logs_volume}",
                 f"KAFKA_IMAGE={KAFKA_IMAGE}",
                 f"KAFKA_PYTHON_VERSION={KAFKA_PYTHON_VERSION}",
+                f"POSTGRES_IMAGE={POSTGRES_IMAGE}",
+                f"PSYCOPG_VERSION={PSYCOPG_VERSION}",
+                f"POSTGRES_DB={POSTGRES_DB}",
+                f"POSTGRES_USER={POSTGRES_USER}",
+                f"POSTGRES_PASSWORD={POSTGRES_PASSWORD}",
+                f"POSTGRES_HOST_PORT={POSTGRES_HOST_PORT}",
+                f"IOC_TTL_HOURS={IOC_TTL_HOURS}",
                 "",
             ]
         ),
@@ -581,7 +599,7 @@ def kafka_topics(_: argparse.Namespace) -> int:
         ],
         check=False,
     )
-    for topic in (RAW_TOPIC, DLQ_TOPIC):
+    for topic in (RAW_TOPIC, NORMALIZED_TOPIC, DLQ_TOPIC):
         run(
             [
                 "docker",
@@ -697,18 +715,285 @@ def kafka_logs(args: argparse.Namespace) -> int:
 
 def kafka_down(_: argparse.Namespace) -> int:
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["down"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "down"], cwd=PLATFORM, check=False)
     else:
         print("Platform runtime env not found; nothing managed from this folder.")
     return 0
 
+
+
+def container_health(name: str) -> str:
+    cp = run_capture(["docker", "inspect", "-f", "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}", name], check=False)
+    return cp.stdout.strip() if cp.returncode == 0 else "missing"
+
+
+def wait_service_stable(name: str, timeout: int = 60, stable_seconds: int = 8) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if wait_container_stable(name, seconds=stable_seconds):
+            return True
+        time.sleep(2)
+    return False
+
+
+def platform_up(_: argparse.Namespace) -> int:
+    """Start the cumulative MVP 0.3 platform without recreating Wazuh/agent."""
+    if not docker_compose_ok():
+        raise SystemExit("Docker Compose is required.")
+    volume = discover_wazuh_logs_volume()
+    print(f"[OK] Discovered Wazuh alert volume: {volume}")
+    write_platform_runtime_env(volume)
+    unpause_project(PLATFORM_PROJECT, "SOC platform")
+
+    cmd = platform_compose_base() + ["--profile", "data", "up", "-d", "--build"]
+    run(cmd, cwd=PLATFORM)
+
+    print("Waiting for Kafka health...")
+    if not wait_container_healthy(KAFKA_CONTAINER, timeout=150):
+        print("[ERROR] Kafka did not become healthy.")
+        return 1
+
+    create_topic(RAW_TOPIC, 72 * 60 * 60 * 1000)
+    create_topic(NORMALIZED_TOPIC, 7 * 24 * 60 * 60 * 1000)
+    create_topic(DLQ_TOPIC, 7 * 24 * 60 * 60 * 1000)
+
+    print("Waiting for PostgreSQL health...")
+    if not wait_container_healthy(POSTGRES_CONTAINER, timeout=120):
+        print("[ERROR] PostgreSQL did not become healthy. Run `python soclab.py postgres-logs`.")
+        return 1
+
+    print("Waiting for ingest bridge stability...")
+    if not wait_service_stable(BRIDGE_CONTAINER, timeout=45, stable_seconds=8):
+        print("[ERROR] Ingest bridge is unstable.")
+        run(["docker", "logs", "--tail", "100", BRIDGE_CONTAINER], check=False)
+        return 1
+
+    print("Waiting for normalizer stability...")
+    if not wait_service_stable(NORMALIZER_CONTAINER, timeout=60, stable_seconds=8):
+        print("[ERROR] Normalizer is unstable.")
+        run(["docker", "logs", "--tail", "120", NORMALIZER_CONTAINER], check=False)
+        return 1
+
+
+    print(f"[OK] Kafka: {KAFKA_IMAGE}")
+    print(f"[OK] PostgreSQL: {POSTGRES_IMAGE} (localhost:{POSTGRES_HOST_PORT})")
+    print("[OK] Wazuh ingest bridge is running")
+    print("[OK] IoC normalizer is running")
+    print(f"[OK] Topic {RAW_TOPIC}: retention 72 h")
+    print(f"[OK] Topic {NORMALIZED_TOPIC}: retention 7 d")
+    print(f"[OK] Topic {DLQ_TOPIC}: retention 7 d")
+    print(f"[INFO] IoC laboratory TTL: {IOC_TTL_HOURS} h; ACTIVE means locally current, not confirmed malicious.")
+    print("Next: `python soclab.py ioc-test`")
+    return 0
+
+
+def db_exec(sql: str, check: bool = True) -> subprocess.CompletedProcess:
+    return run_capture(
+        [
+            "docker", "exec", POSTGRES_CONTAINER,
+            "psql", "-U", POSTGRES_USER, "-d", POSTGRES_DB,
+            "-X", "-A", "-t", "-c", sql,
+        ],
+        check=check,
+    )
+
+
+def db_scalar(sql: str) -> str:
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        raise RuntimeError(cp.stdout.strip() or "PostgreSQL query failed")
+    lines = [line.strip() for line in cp.stdout.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def db_peek(args: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running. Run `python soclab.py platform-up` first.")
+        return 1
+    sql = f"""
+    SELECT ioc_type || E'\t' || normalized_value || E'\t' || status || E'\t' ||
+           to_char(first_seen AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || E'\t' ||
+           to_char(last_seen AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || E'\t' ||
+           to_char(valid_until AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || E'\t' ||
+           observation_count::text
+      FROM v_ioc_summary
+     ORDER BY last_seen DESC
+     LIMIT {max(1, min(args.limit, 100))};
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        print(cp.stdout)
+        return cp.returncode
+    print("type\tvalue\tstatus\tfirst_seen_utc\tlast_seen_utc\tvalid_until_utc\tobservations")
+    print(cp.stdout.strip() or "(no IoCs persisted yet)")
+    return 0
+
+
+def db_counts(_: argparse.Namespace) -> int:
+    sql = "SELECT (SELECT count(*) FROM soc_events)||'|'||(SELECT count(*) FROM iocs)||'|'||(SELECT count(*) FROM ioc_observations);"
+    raw = db_scalar(sql)
+    parts = raw.split("|")
+    if len(parts) == 3:
+        print(f"events={parts[0]} iocs={parts[1]} observations={parts[2]}")
+    else:
+        print(raw)
+    return 0
+
+
+def normalizer_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
+    return 0
+
+
+def postgres_logs(args: argparse.Namespace) -> int:
+    run(["docker", "logs", "--tail", str(args.tail), POSTGRES_CONTAINER], check=False)
+    return 0
+
+
+def preflight_ioc_pipeline() -> list[str]:
+    problems = preflight_pipeline()
+    if container_state(POSTGRES_CONTAINER) != "running":
+        problems.append(f"PostgreSQL state is {container_state(POSTGRES_CONTAINER)!r}; expected 'running'.")
+    elif container_health(POSTGRES_CONTAINER) not in {"healthy", "running"}:
+        problems.append(f"PostgreSQL health is {container_health(POSTGRES_CONTAINER)!r}.")
+    if container_state(NORMALIZER_CONTAINER) != "running":
+        problems.append(f"Normalizer state is {container_state(NORMALIZER_CONTAINER)!r}; expected 'running'.")
+    elif not wait_container_stable(NORMALIZER_CONTAINER, seconds=3):
+        problems.append("Normalizer is restarting or unstable.")
+    return problems
+
+
+def find_marker_ioc(marker: str, normalized_value: str) -> dict[str, object] | None:
+    # marker is generated internally as [a-z0-9-], so interpolation is safe here.
+    sql = f"""
+    SELECT json_build_object(
+        'trace_id', e.trace_id::text,
+        'wazuh_event_id', e.wazuh_event_id,
+        'ioc_id', i.ioc_id::text,
+        'ioc_type', i.ioc_type,
+        'normalized_value', i.normalized_value,
+        'status', i.status,
+        'first_seen', i.first_seen,
+        'last_seen', i.last_seen,
+        'valid_until', i.valid_until,
+        'observation_count', (SELECT count(*) FROM ioc_observations x WHERE x.ioc_id=i.ioc_id)
+    )::text
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+     WHERE e.full_log LIKE '%{marker}%' AND i.normalized_value='{normalized_value}'
+     ORDER BY e.created_at DESC
+     LIMIT 1;
+    """
+    raw = db_scalar(sql)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def wait_marker_ioc(marker: str, normalized_value: str, timeout: int = 75) -> dict[str, object] | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            result = find_marker_ioc(marker, normalized_value)
+        except RuntimeError:
+            result = None
+        if result:
+            return result
+        time.sleep(2)
+    return None
+
+
+def ioc_test(_: argparse.Namespace) -> int:
+    problems = preflight_ioc_pipeline()
+    if problems:
+        print("[FAIL] IoC pipeline preflight found blocking conditions:")
+        for problem in problems:
+            print(f"  - {problem}")
+        print("Run `python soclab.py platform-up`, then inspect status/logs.")
+        return 2
+
+    test_ip = "203.0.113.10"
+    before_raw = db_scalar(f"SELECT COALESCE((SELECT observation_count FROM v_ioc_summary WHERE ioc_type='ipv4' AND normalized_value='{test_ip}'),0);")
+    before = int(before_raw or "0")
+    print(f"Existing observations for {test_ip}: {before}")
+
+    results: list[dict[str, object]] = []
+    for idx in (1, 2):
+        marker = f"soclabioc-{idx}-{uuid.uuid4().hex[:8]}"
+        path, line = append_synthetic_event(username=marker, srcip=test_ip)
+        print(f"\nGenerated IoC test event #{idx}:")
+        print(line)
+        print(f"Source file: {path}")
+        print("Waiting for Wazuh -> Kafka -> normalizer -> PostgreSQL...")
+        result = wait_marker_ioc(marker, test_ip, timeout=75)
+        if not result:
+            print(f"[FAIL] Event #{idx} was not persisted as a normalized IoC within the timeout.")
+            print("Inspect `python soclab.py normalizer-logs` and `python soclab.py bridge-logs`.")
+            return 2
+        results.append(result)
+        print(f"[OK] Event #{idx} persisted. trace_id={result.get('trace_id')}")
+
+    after = int(db_scalar(f"SELECT COALESCE((SELECT observation_count FROM v_ioc_summary WHERE ioc_type='ipv4' AND normalized_value='{test_ip}'),0);") or "0")
+    ioc_rows = int(db_scalar(f"SELECT count(*) FROM iocs WHERE ioc_type='ipv4' AND normalized_value='{test_ip}';") or "0")
+
+    print("\n--- Idempotency result ---")
+    print(f"IoC rows for {test_ip}: {ioc_rows}")
+    print(f"Observations before: {before}")
+    print(f"Observations after:  {after}")
+    print(f"Observations added:  {after - before}")
+
+    if ioc_rows != 1 or after < before + 2:
+        print("[FAIL] Expected one IoC row and at least two new observations.")
+        return 2
+
+    last = results[-1]
+    print("\n[OK] End-to-end IoC persistence verified.")
+    print(f"trace_id: {last.get('trace_id')}")
+    print(f"wazuh event_id: {last.get('wazuh_event_id')}")
+    print(f"ioc_id: {last.get('ioc_id')}")
+    print(f"ioc_type: {last.get('ioc_type')}")
+    print(f"normalized_value: {last.get('normalized_value')}")
+    print(f"status: {last.get('status')}")
+    print(f"valid_until: {last.get('valid_until')}")
+    print(f"topic: {NORMALIZED_TOPIC}")
+    print(f"database: PostgreSQL / {POSTGRES_DB}")
+    return 0
+
+
+def ioc_expire(_: argparse.Namespace) -> int:
+    if container_state(POSTGRES_CONTAINER) != "running":
+        print("PostgreSQL is not running.")
+        return 1
+    sql = "UPDATE iocs SET status='EXPIRED', updated_at=NOW() WHERE status IN ('ACTIVE','WATCH') AND valid_until <= NOW(); SELECT count(*) FROM iocs WHERE status='EXPIRED';"
+    cp = db_exec(sql, check=False)
+    print(cp.stdout.strip())
+    return cp.returncode
+
+
+def test_normalizer(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "normalizer"
+    env = os.environ.copy()
+    current = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(service) + (os.pathsep + current if current else "")
+    print("\n$ python -m unittest discover -s services/normalizer/tests -v")
+    cp = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(service / "tests"), "-v"],
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+    )
+    return cp.returncode
 
 def resume(_: argparse.Namespace) -> int:
     resumed = 0
     for project, title in (
         (WAZUH_PROJECT, "Wazuh central"),
         (AGENT_PROJECT, "Wazuh lab agent"),
-        (PLATFORM_PROJECT, "Kafka + ingest bridge"),
+        (PLATFORM_PROJECT, "SOC platform"),
     ):
         resumed += unpause_project(project, title)
     if resumed:
@@ -719,7 +1004,7 @@ def resume(_: argparse.Namespace) -> int:
 def status(_: argparse.Namespace) -> int:
     print_project_status(WAZUH_PROJECT, "Wazuh central")
     print_project_status(AGENT_PROJECT, "Wazuh lab agent")
-    print_project_status(PLATFORM_PROJECT, "Kafka + ingest bridge")
+    print_project_status(PLATFORM_PROJECT, "SOC platform")
     paused_wazuh = project_paused_containers(WAZUH_PROJECT) + project_paused_containers(AGENT_PROJECT)
     paused_platform = project_paused_containers(PLATFORM_PROJECT)
     if paused_wazuh:
@@ -728,6 +1013,10 @@ def status(_: argparse.Namespace) -> int:
         print(f"[WARN] Paused platform containers detected: {', '.join(paused_platform)}. `kafka-up` 0.2.3 will unpause them automatically, or run `python soclab.py resume`.")
     if container_state(BRIDGE_CONTAINER) not in {"running", "missing"}:
         print("[WARN] Ingest bridge is not stable. Run `python soclab.py bridge-logs`.")
+    if container_state(POSTGRES_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] PostgreSQL is not stable. Run `python soclab.py postgres-logs`.")
+    if container_state(NORMALIZER_CONTAINER) not in {"running", "missing"}:
+        print("[WARN] Normalizer is not stable. Run `python soclab.py normalizer-logs`.")
     return 0
 
 
@@ -758,7 +1047,7 @@ def reset(args: argparse.Namespace) -> int:
     if not args.yes:
         raise SystemExit("Reset deletes project-owned Docker volumes and the local vendor checkout. Re-run with --yes if intended.")
     if PLATFORM_RUNTIME_ENV.exists():
-        run(platform_compose_base() + ["down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
+        run(platform_compose_base() + ["--profile", "data", "down", "-v", "--remove-orphans"], cwd=PLATFORM, check=False)
         PLATFORM_RUNTIME_ENV.unlink(missing_ok=True)
     if AGENT.exists():
         run(["docker", "compose", "-p", AGENT_PROJECT, "down", "-v"], cwd=AGENT, check=False)
@@ -768,7 +1057,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.2 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.3 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -788,7 +1077,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.2.2")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.3.0")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -804,7 +1093,8 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--tail", type=int, default=100)
     lp.set_defaults(func=logs)
 
-    sub.add_parser("kafka-up", help="Discover Wazuh alerts volume and start Kafka + bridge").set_defaults(func=kafka_up)
+    sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.3: Kafka, bridge, PostgreSQL and normalizer").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -824,8 +1114,24 @@ def build_parser() -> argparse.ArgumentParser:
     kl.set_defaults(func=kafka_logs)
 
     sub.add_parser("kafka-test", help="Generate a unique Wazuh event and prove it reaches Kafka").set_defaults(func=kafka_test)
-    sub.add_parser("kafka-down", help="Stop Kafka + bridge while preserving their volumes").set_defaults(func=kafka_down)
+    sub.add_parser("ioc-test", help="Prove two events become one persisted IoC with two observations").set_defaults(func=ioc_test)
+    sub.add_parser("ioc-expire", help="Apply the local valid_until lifecycle rule now").set_defaults(func=ioc_expire)
+
+    dp = sub.add_parser("db-peek", help="Show the most recently observed normalized IoCs")
+    dp.add_argument("--limit", type=int, default=10)
+    dp.set_defaults(func=db_peek)
+    sub.add_parser("db-counts", help="Show event/IoC/observation row counts").set_defaults(func=db_counts)
+
+    nl = sub.add_parser("normalizer-logs", help="Show IoC normalizer logs")
+    nl.add_argument("--tail", type=int, default=120)
+    nl.set_defaults(func=normalizer_logs)
+    pl = sub.add_parser("postgres-logs", help="Show PostgreSQL logs")
+    pl.add_argument("--tail", type=int, default=120)
+    pl.set_defaults(func=postgres_logs)
+
+    sub.add_parser("kafka-down", help="Stop the SOC platform while preserving volumes").set_defaults(func=kafka_down)
     sub.add_parser("test-bridge", help="Run local envelope unit tests").set_defaults(func=test_bridge)
+    sub.add_parser("test-normalizer", help="Run local IoC normalization unit tests").set_defaults(func=test_normalizer)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 
     rp = sub.add_parser("reset", help="Delete locally managed runtime volumes and vendor checkout")
