@@ -1,4 +1,4 @@
-# tesis-soc-lab — MVP 0.9.0
+# tesis-soc-lab — MVP 0.9.1.0
 
 **Instrumentación experimental + curación reproducible de datasets históricos de IoCs.**
 
@@ -157,3 +157,27 @@ python soclab.py dataset-metadata
 ## Siguiente paso científico
 
 Revalidar etiquetas y construir `dataset_scientific_ready_v1` con provenance y fecha. Solo entonces se entrenarán versiones experimentales de RF/MBK aptas para calcular Accuracy, Macro-F1, FPR/FNR y Silhouette como resultados de tesis.
+
+
+## TV2 / CUS-1 live demonstration (0.9.1)
+
+Open the console and keep **CUS-1 · Monitor en vivo** visible:
+
+```powershell
+python soclab.py console-open
+python soclab.py demo-burst --attackers 5 --events-per-attacker 2 --interval 0.35
+```
+
+For the formal end-to-end acceptance check:
+
+```powershell
+python soclab.py cus1-demo --attackers 4 --events-per-attacker 2
+```
+
+Then inspect a trace returned by the command:
+
+```powershell
+python soclab.py trace-show <trace_id>
+```
+
+The demo uses only IANA TEST-NET addresses and writes controlled SSH-failure telemetry to the local synthetic log; it does not send real attack traffic.

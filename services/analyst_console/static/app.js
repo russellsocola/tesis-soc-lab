@@ -17,6 +17,29 @@ function saveAnalyst(){ localStorage.setItem('soclab.analyst', $('analyst').valu
 $('analyst').value = localStorage.getItem('soclab.analyst') || 'analyst-lab';
 $('analyst').addEventListener('change', saveAnalyst);
 
+async function loadIngest(){
+  const [stats,data] = await Promise.all([
+    api('/api/ingest/stats?window_minutes=15'),
+    api('/api/ingest/recent?window_minutes=15&limit=80')
+  ]);
+  $('ingestEvents').textContent=stats.events;
+  $('ingestOrigins').textContent=stats.unique_origins;
+  $('ingestEndpoints').textContent=stats.endpoints;
+  const body=$('ingestBody');
+  const items=data.items||[];
+  if(!items.length){body.innerHTML='<tr><td colspan="8" class="empty">Sin eventos IPv4 en los últimos 15 minutos.</td></tr>';return;}
+  body.innerHTML=items.map(x=>`<tr>
+    <td>${when(x.observed_at)}</td>
+    <td><b class="ioc-value">${esc(x.normalized_value)}</b>${x.demo_marker?`<small class="subline">${esc(x.demo_marker)}</small>`:''}</td>
+    <td><span class="badge status">${esc(x.source_network)}</span></td>
+    <td>${esc(x.agent_id||'–')} · ${esc(x.agent_name||'–')}</td>
+    <td title="${esc(x.rule_description)}">${esc(x.rule_id)} · L${esc(x.rule_level)}<small class="subline">${esc((x.rule_description||'').slice(0,44))}</small></td>
+    <td><span class="badge status">${esc(x.ioc_status)}</span></td>
+    <td><code title="${esc(x.trace_id)}">${esc(String(x.trace_id).slice(0,8))}…</code></td>
+    <td>${x.priority_level?`<span class="badge ${x.priority_level}">${esc(x.priority_level)}</span>`:'<span class="badge status">procesando</span>'}</td>
+  </tr>`).join('');
+}
+
 async function loadStats(){
   const s = await api('/api/stats');
   $('criticalCount').textContent=s.critical; $('highCount').textContent=s.high;
@@ -111,7 +134,7 @@ async function submitAction(id, action){
 }
 
 async function refresh(){
-  try{await Promise.all([loadStats(),loadQueue()]); if(selectedId) await openDetail(selectedId);}catch(e){$('queueBody').innerHTML=`<tr><td colspan="8" class="empty error">${esc(e.message)}</td></tr>`;}
+  try{await Promise.all([loadIngest(),loadStats(),loadQueue()]); if(selectedId) await openDetail(selectedId);}catch(e){$('queueBody').innerHTML=`<tr><td colspan="8" class="empty error">${esc(e.message)}</td></tr>`;}
 }
 $('refreshBtn').addEventListener('click',refresh); $('priorityFilter').addEventListener('change',refresh); $('statusFilter').addEventListener('change',refresh);
-refresh(); setInterval(()=>{if(!document.hidden) Promise.all([loadStats(),loadQueue()]).catch(()=>{});},10000);
+refresh(); setInterval(()=>{if(!document.hidden) loadIngest().catch(()=>{});},3000); setInterval(()=>{if(!document.hidden) Promise.all([loadStats(),loadQueue()]).catch(()=>{});},10000);

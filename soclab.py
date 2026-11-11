@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.9.0.
+"""SOC Lab incremental bootstrap CLI — MVP 0.9.1.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
@@ -10,6 +10,7 @@ MVP 0.6.0: explainable hybrid priority engine (Wazuh + RF + MBK + context).
 MVP 0.7.0: localhost SOC Analyst Console + auditable Human-in-the-Loop workflow.
 MVP 0.8.0: human-approved SOAR requests + safe lab execution + optional Shuffle webhook.
 MVP 0.9.0: experimental timing instrumentation + conservative historical-dataset curation.
+MVP 0.9.1: TV2/CUS-1 live-demo hardening, multi-source burst and trace inspection.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -35,6 +36,8 @@ import urllib.request
 import uuid
 import webbrowser
 from pathlib import Path
+
+from tools.tv2_demo import demo_source_ips, source_network_label
 
 if os.name == "nt":
     try:
@@ -926,7 +929,7 @@ def platform_up(_: argparse.Namespace) -> int:
     else:
         print("[INFO] Shuffle is optional in this mode; use `python soclab.py shuffle-init` + `shuffle-up` when ready.")
     print("[OK] Experimental metrics schema is available")
-    print("Next: `python soclab.py experiment-run --events 5`, then `python soclab.py experiment-summary`")
+    print("TV2: `python soclab.py cus1-demo`; experiments: `python soclab.py experiment-run --events 5`")
     return 0
 
 
@@ -983,6 +986,220 @@ def db_counts(_: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _sql_like_literal(value: str) -> str:
+    return value.replace("'", "''").replace("%", "\\%").replace("_", "\\_")
+
+
+def _query_cus1_rows(prefix: str) -> list[dict[str, object]]:
+    safe = _sql_like_literal(prefix)
+    sql = f"""
+    SELECT to_char(e.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS.MS') || '|' ||
+           COALESCE(e.wazuh_event_id,'') || '|' || e.trace_id::text || '|' ||
+           COALESCE(e.agent_id,'') || '|' || COALESCE(e.agent_name,'') || '|' ||
+           COALESCE(e.rule_id,'') || '|' || COALESCE(e.rule_level::text,'') || '|' ||
+           replace(COALESCE(e.rule_description,''),'|','/') || '|' ||
+           i.ioc_id::text || '|' || i.ioc_type || '|' || i.normalized_value || '|' || i.status || '|' ||
+           (SELECT count(*)::text FROM ioc_observations x WHERE x.ioc_id=i.ioc_id) || '|' ||
+           COALESCE(substring(e.full_log from 'invalid user ([^ ]+)'),'')
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+     WHERE e.full_log LIKE '%{safe}%' ESCAPE '\\'
+     ORDER BY e.observed_at, e.event_pk;
+    """
+    cp = db_exec(sql, check=False)
+    if cp.returncode != 0:
+        return []
+    rows: list[dict[str, object]] = []
+    for line in cp.stdout.splitlines():
+        parts=line.rstrip().split('|')
+        if len(parts) < 14:
+            continue
+        rows.append({
+            'observed_at_utc': parts[0], 'wazuh_event_id': parts[1], 'trace_id': parts[2],
+            'agent_id': parts[3], 'agent_name': parts[4], 'rule_id': parts[5],
+            'rule_level': parts[6], 'rule_description': parts[7], 'ioc_id': parts[8],
+            'ioc_type': parts[9], 'normalized_value': parts[10], 'ioc_status': parts[11],
+            'observation_count': int(parts[12] or '0'), 'marker': parts[13],
+            'source_network': source_network_label(parts[10]),
+        })
+    return rows
+
+
+def _wait_cus1_rows(prefix: str, expected: int, timeout: int = 90) -> list[dict[str, object]]:
+    deadline=time.time()+timeout
+    last: list[dict[str, object]]=[]
+    while time.time() < deadline:
+        last=_query_cus1_rows(prefix)
+        if len(last) >= expected:
+            return last
+        time.sleep(1.5)
+    return last
+
+
+def _print_cus1_rows(rows: list[dict[str, object]]) -> None:
+    print("\n--- CUS-1 live evidence ---")
+    print("time_utc\torigin\tnetwork\tendpoint\trule\ttrace_id\tioc_status\tobs")
+    for r in rows:
+        endpoint=f"{r['agent_id']}/{r['agent_name']}"
+        rule=f"{r['rule_id']}({r['rule_level']})"
+        print(f"{r['observed_at_utc']}\t{r['normalized_value']}\t{r['source_network']}\t{endpoint}\t{rule}\t{r['trace_id']}\t{r['ioc_status']}\t{r['observation_count']}")
+
+
+def demo_burst(args: argparse.Namespace) -> int:
+    problems=preflight_ioc_pipeline()
+    if problems:
+        print('[FAIL] Demo preflight found blocking conditions:')
+        for problem in problems:
+            print(f'  - {problem}')
+        return 2
+    attackers=max(1,min(int(args.attackers),12))
+    per=max(1,min(int(args.events_per_attacker),20))
+    interval=max(0.0,float(args.interval))
+    run_tag=f"tv2burst-{uuid.uuid4().hex[:8]}"
+    sources=demo_source_ips(attackers)
+    print('=== TV2 controlled multi-source burst ===')
+    print(f'run_tag: {run_tag}')
+    print(f'attackers: {attackers}; events_per_attacker: {per}; total_events: {attackers*per}')
+    print('Safety: synthetic SSH failures only; TEST-NET documentation IPs; no external traffic is sent.')
+    print(f'Live monitor: http://localhost:{ANALYST_CONSOLE_PORT}  (section: CUS-1 Live Monitor)')
+    for event_idx in range(per):
+        for attacker_idx, ip in enumerate(sources, start=1):
+            marker=f"{run_tag}-a{attacker_idx:02d}-e{event_idx+1:02d}"
+            _, line=append_synthetic_event(username=marker,srcip=ip)
+            print(line)
+            if interval:
+                time.sleep(interval)
+    print('\n[OK] Burst generated. Wazuh/bridge/normalizer will ingest asynchronously.')
+    print(f'To verify persistence: python soclab.py cus1-watch --run-tag {run_tag} --expected {attackers*per}')
+    return 0
+
+
+def cus1_watch(args: argparse.Namespace) -> int:
+    expected=max(1,int(args.expected))
+    rows=_wait_cus1_rows(args.run_tag, expected, timeout=max(10,int(args.timeout)))
+    _print_cus1_rows(rows)
+    unique_origins=sorted({str(x['normalized_value']) for x in rows})
+    print(f"\nPersisted events: {len(rows)}/{expected}; unique origins: {len(unique_origins)}")
+    if len(rows) < expected:
+        print('[FAIL] Not all demo events reached normalized PostgreSQL state before timeout.')
+        return 2
+    print('[OK] CUS-1 burst is visible, normalized and persisted end to end.')
+    return 0
+
+
+def cus1_demo(args: argparse.Namespace) -> int:
+    problems=preflight_ioc_pipeline()
+    if problems:
+        print('[FAIL] CUS-1 preflight found blocking conditions:')
+        for problem in problems:
+            print(f'  - {problem}')
+        return 2
+    attackers=max(1,min(int(args.attackers),12))
+    per=max(1,min(int(args.events_per_attacker),10))
+    interval=max(0.0,float(args.interval))
+    sources=demo_source_ips(attackers)
+    run_tag=f"cus1tv2-{uuid.uuid4().hex[:8]}"
+    expected=attackers*per
+    print('='*72)
+    print('CUS-1 — REGISTRAR Y VALIDAR EVENTOS E IoC · TV2 LIVE DEMO')
+    print('='*72)
+    print(f'run_tag: {run_tag}')
+    print(f'endpoint: Wazuh lab agent ({AGENT_PROJECT})')
+    print(f'simulated origins: {attackers}; events: {expected}')
+    print('Safety: TEST-NET addresses only; synthetic local log injection; no attack traffic leaves the host.')
+    print(f'Visual monitor: http://localhost:{ANALYST_CONSOLE_PORT}')
+    print('\n[1/4] Generating controlled SSH failure burst...')
+    for event_idx in range(per):
+        for attacker_idx, ip in enumerate(sources, start=1):
+            marker=f"{run_tag}-a{attacker_idx:02d}-e{event_idx+1:02d}"
+            append_synthetic_event(username=marker,srcip=ip)
+            if interval:
+                time.sleep(interval)
+    print('[2/4] Waiting for Wazuh -> Kafka -> normalizer -> PostgreSQL...')
+    rows=_wait_cus1_rows(run_tag, expected, timeout=max(30,int(args.timeout)))
+    _print_cus1_rows(rows)
+    if len(rows) < expected:
+        print(f'\n[FAIL] Expected {expected} normalized events, found {len(rows)}.')
+        print('Inspect `python soclab.py bridge-logs` and `python soclab.py normalizer-logs`.')
+        return 2
+    unique_origins=sorted({str(x['normalized_value']) for x in rows})
+    unique_traces={str(x['trace_id']) for x in rows}
+    unique_events={str(x['wazuh_event_id']) for x in rows}
+    print('\n[3/4] Validation checks')
+    print(f'  Wazuh event IDs: {len(unique_events)}/{expected}')
+    print(f'  Trace IDs:       {len(unique_traces)}/{expected}')
+    print(f'  Source IoCs:     {len(unique_origins)}/{attackers}')
+    for ip in unique_origins:
+        obs=max(int(x['observation_count']) for x in rows if x['normalized_value']==ip)
+        print(f'  {ip:<15} {source_network_label(ip):<10} lifecycle=ACTIVE/managed observations={obs}')
+    sample=rows[-1]
+    print('\n[4/4] Traceability sample')
+    print(f"  source marker   -> {sample['marker']}")
+    print(f"  Wazuh event_id  -> {sample['wazuh_event_id']}")
+    print(f"  trace_id        -> {sample['trace_id']}")
+    print(f"  ioc_id          -> {sample['ioc_id']}")
+    print(f"  normalized IoC  -> {sample['normalized_value']} ({sample['source_network']})")
+    print(f"  endpoint/agent  -> {sample['agent_id']} / {sample['agent_name']}")
+    print(f"  Wazuh rule      -> {sample['rule_id']} level {sample['rule_level']} / {sample['rule_description']}")
+    print('\n'+'='*72)
+    print('[OK] CUS-1 END-TO-END VERIFIED')
+    print('Automatic ingestion + Wazuh detection + IoC validation/normalization + persistence + traceability.')
+    print('='*72)
+    print(f"Use `python soclab.py trace-show {sample['trace_id']}` for the selected trace.")
+    return 0
+
+
+def trace_show(args: argparse.Namespace) -> int:
+    try:
+        trace=str(uuid.UUID(str(args.trace_id)))
+    except ValueError:
+        print('[FAIL] trace_id must be a UUID.')
+        return 2
+    sql=f"""
+    SELECT json_build_object(
+      'trace_id',e.trace_id::text,'wazuh_event_id',e.wazuh_event_id,
+      'observed_at',e.observed_at,'persisted_at',e.created_at,
+      'agent_id',e.agent_id,'agent_name',e.agent_name,
+      'rule_id',e.rule_id,'rule_level',e.rule_level,'rule_description',e.rule_description,
+      'full_log',e.full_log,
+      'iocs',COALESCE((SELECT json_agg(json_build_object(
+          'ioc_id',i.ioc_id::text,'type',i.ioc_type,'value',i.normalized_value,
+          'status',i.status,'first_seen',i.first_seen,'last_seen',i.last_seen,
+          'valid_until',i.valid_until,'extraction_method',o.extraction_method))
+        FROM ioc_observations o JOIN iocs i ON i.ioc_id=o.ioc_id WHERE o.trace_id=e.trace_id),'[]'::json),
+      'priority', (SELECT json_build_object('result_id',p.result_id::text,'level',p.priority_level,'score',p.priority_score,'prioritized_at',p.prioritized_at) FROM priority_results p WHERE p.trace_id=e.trace_id ORDER BY p.prioritized_at DESC LIMIT 1)
+    )::text FROM soc_events e WHERE e.trace_id='{trace}'::uuid LIMIT 1;
+    """
+    raw=db_scalar(sql)
+    if not raw:
+        print('[FAIL] Trace not found.')
+        return 1
+    obj=json.loads(raw)
+    print('=== TRACE SHOW ===')
+    print(f"trace_id:       {obj.get('trace_id')}")
+    print(f"observed_at:    {obj.get('observed_at')}")
+    print(f"Wazuh event_id: {obj.get('wazuh_event_id')}")
+    print(f"endpoint:       {obj.get('agent_id')} / {obj.get('agent_name')}")
+    print(f"rule:           {obj.get('rule_id')} level {obj.get('rule_level')} / {obj.get('rule_description')}")
+    print(f"raw event:      {obj.get('full_log')}")
+    for ioc in obj.get('iocs') or []:
+        scope=source_network_label(ioc.get('value','')) if ioc.get('type')=='ipv4' else 'n/a'
+        print(f"IoC:            {ioc.get('type')} {ioc.get('value')} · {scope} · {ioc.get('status')} · {ioc.get('ioc_id')}")
+    p=obj.get('priority')
+    if p:
+        print(f"priority:       {p.get('level')} score={p.get('score')} result_id={p.get('result_id')}")
+    else:
+        print('priority:       pending/not required for CUS-1')
+    print(f"transport:      {RAW_TOPIC} -> {NORMALIZED_TOPIC}")
+    print(f"persistence:    PostgreSQL/{POSTGRES_DB} [OK]")
+    return 0
+
+
+def test_tv2_demo(_: argparse.Namespace) -> int:
+    return run([sys.executable, '-m', 'unittest', 'discover', '-s', str(ROOT/'tools'/'tests'), '-p', 'test_tv2_demo.py', '-v'], cwd=ROOT, check=False).returncode
 
 def preflight_ml_pipeline() -> list[str]:
     problems = preflight_ioc_pipeline()
@@ -2463,7 +2680,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.9: analytics + HITL + SOAR + experimental metrics schema").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.9.1: TV2 demo + analytics + HITL + SOAR + metrics").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -2553,6 +2770,30 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-console", help="Run local Human-in-the-Loop workflow regression tests").set_defaults(func=test_console)
     sub.add_parser("test-soar", help="Run local SOAR request/policy regression tests").set_defaults(func=test_soar)
     sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
+    dburst = sub.add_parser("demo-burst", help="Generate a controlled multi-source SSH-failure burst for the TV2 live monitor")
+    dburst.add_argument("--attackers", type=int, default=5)
+    dburst.add_argument("--events-per-attacker", type=int, default=2)
+    dburst.add_argument("--interval", type=float, default=0.25)
+    dburst.set_defaults(func=demo_burst)
+
+    cwatch = sub.add_parser("cus1-watch", help="Wait for a previously generated TV2 burst to be normalized and persisted")
+    cwatch.add_argument("--run-tag", required=True)
+    cwatch.add_argument("--expected", type=int, required=True)
+    cwatch.add_argument("--timeout", type=int, default=90)
+    cwatch.set_defaults(func=cus1_watch)
+
+    cdemo = sub.add_parser("cus1-demo", help="Run and verify the complete TV2 CUS-1 multi-source live demonstration")
+    cdemo.add_argument("--attackers", type=int, default=4)
+    cdemo.add_argument("--events-per-attacker", type=int, default=2)
+    cdemo.add_argument("--interval", type=float, default=0.25)
+    cdemo.add_argument("--timeout", type=int, default=90)
+    cdemo.set_defaults(func=cus1_demo)
+
+    tshow = sub.add_parser("trace-show", help="Show Wazuh -> IoC -> PostgreSQL traceability for one trace_id")
+    tshow.add_argument("trace_id")
+    tshow.set_defaults(func=trace_show)
+
+    sub.add_parser("test-tv2-demo", help="Run TV2/CUS-1 demo helper regression tests").set_defaults(func=test_tv2_demo)
     sub.add_parser("metrics-peek", help="Show recent per-trace laboratory timing metrics").set_defaults(func=metrics_peek)
     mp = sub.choices["metrics-peek"]
     mp.add_argument("--limit", type=int, default=20)

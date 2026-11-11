@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 — TV2/CUS-1 demo hardening
+
+- Added live CUS-1 ingest monitor to the SOC Analyst Console.
+- Added `demo-burst`, `cus1-watch`, `cus1-demo`, and `trace-show`.
+- Multi-source demo uses IANA TEST-NET addresses only and emits no external attack traffic.
+- Added TV2 runbook and CUS-1 evidence checklist.
+- Preserved MVP 0.9 experimental instrumentation and research-data gate.
+
 ## 0.9.0 — Experimental instrumentation and research dataset gate
 
 - Adds PostgreSQL migration `007_experiment_schema.sql` with experiment runs, members and trace timing views.

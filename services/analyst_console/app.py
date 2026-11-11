@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import uuid
 from pathlib import Path
@@ -22,7 +23,7 @@ from workflow import (
     normalize_action,
 )
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.1"
 SOAR_POLICY_VERSION = "soar-0.1.0-lab"
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -57,6 +58,20 @@ def serialize(value: Any) -> Any:
     return value
 
 
+def source_network_label(value: str) -> str:
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return "INVALID"
+    for cidr, label in (("192.0.2.0/24","TEST-NET-1"),("198.51.100.0/24","TEST-NET-2"),("203.0.113.0/24","TEST-NET-3")):
+        if ip in ipaddress.ip_network(cidr):
+            return label
+    if ip.is_loopback:
+        return "LOOPBACK"
+    if ip.is_private:
+        return "RFC1918/NON-GLOBAL"
+    return "GLOBAL/OTHER"
+
 class AnalystActionRequest(BaseModel):
     action_type: str = Field(min_length=2, max_length=40)
     analyst_alias: str = Field(min_length=1, max_length=80)
@@ -85,6 +100,70 @@ def health():
         "soar_policy_version": SOAR_POLICY_VERSION,
         "security_mode": LAB_SECURITY_MODE,
     }
+
+
+@app.get("/api/ingest/stats")
+def ingest_stats(window_minutes: int = Query(default=15, ge=1, le=1440)):
+    sql = """
+    WITH recent AS (
+      SELECT DISTINCT e.event_pk,e.observed_at,e.agent_id,e.rule_id,i.normalized_value
+        FROM soc_events e
+        JOIN ioc_observations o ON o.event_pk=e.event_pk
+        JOIN iocs i ON i.ioc_id=o.ioc_id
+       WHERE e.observed_at >= NOW() - (%s || ' minutes')::interval
+         AND i.ioc_type='ipv4'
+    )
+    SELECT COUNT(*)::int AS events,
+           COUNT(DISTINCT normalized_value)::int AS unique_origins,
+           COUNT(DISTINCT agent_id)::int AS endpoints,
+           COUNT(DISTINCT rule_id)::int AS rules,
+           MIN(observed_at) AS first_seen,
+           MAX(observed_at) AS last_seen
+      FROM recent
+    """
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(sql,(window_minutes,))
+        return serialize(cur.fetchone())
+
+
+@app.get("/api/ingest/recent")
+def ingest_recent(
+    window_minutes: int = Query(default=15, ge=1, le=1440),
+    limit: int = Query(default=50, ge=1, le=250),
+):
+    sql = """
+    SELECT e.trace_id,e.wazuh_event_id,e.observed_at,e.created_at AS persisted_at,
+           e.agent_id,e.agent_name,e.rule_id,e.rule_level,e.rule_description,e.full_log,
+           i.ioc_id,i.ioc_type,i.normalized_value,i.status AS ioc_status,
+           o.extraction_method,
+           p.priority_level,p.priority_score,p.prioritized_at
+      FROM soc_events e
+      JOIN ioc_observations o ON o.event_pk=e.event_pk
+      JOIN iocs i ON i.ioc_id=o.ioc_id
+      LEFT JOIN LATERAL (
+          SELECT priority_level,priority_score,prioritized_at FROM priority_results x
+           WHERE x.trace_id=e.trace_id AND x.ioc_id=i.ioc_id ORDER BY prioritized_at DESC LIMIT 1
+      ) p ON TRUE
+     WHERE e.observed_at >= NOW() - (%s || ' minutes')::interval
+       AND i.ioc_type='ipv4'
+     ORDER BY e.observed_at DESC,e.event_pk DESC
+     LIMIT %s
+    """
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(sql,(window_minutes,limit))
+        rows=cur.fetchall()
+    items=[]
+    for row in rows:
+        x=dict(row)
+        x['source_network']=source_network_label(str(x.get('normalized_value') or ''))
+        full=str(x.get('full_log') or '')
+        marker=''
+        token='invalid user '
+        if token in full:
+            marker=full.split(token,1)[1].split(' ',1)[0]
+        x['demo_marker']=marker
+        items.append(x)
+    return {'items':serialize(items),'window_minutes':window_minutes,'limit':limit}
 
 
 @app.get("/api/stats")
