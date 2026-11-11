@@ -1,0 +1,42 @@
+{
+  "schema_version": "0.4.1",
+  "feature_count": 28,
+  "features": [
+    "type_ipv4",
+    "type_ipv6",
+    "type_domain",
+    "type_url",
+    "length",
+    "entropy",
+    "digit_ratio",
+    "alpha_ratio",
+    "special_ratio",
+    "dot_count",
+    "hyphen_count",
+    "slash_count",
+    "question_count",
+    "colon_count",
+    "percent_count",
+    "unique_char_ratio",
+    "ipv4_octet_mean",
+    "ipv4_octet_std",
+    "ipv4_is_rfc1918",
+    "ipv4_is_global",
+    "ipv4_is_documentation",
+    "ipv4_is_loopback",
+    "ipv4_is_multicast",
+    "domain_label_count",
+    "url_path_depth",
+    "url_query_param_count",
+    "rule_level",
+    "observation_count"
+  ],
+  "semantics": {
+    "ipv4_is_rfc1918": "1 only for 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16",
+    "ipv4_is_global": "Python ipaddress IPv4Address.is_global",
+    "ipv4_is_documentation": "1 for RFC 5737 TEST-NET-1/2/3 ranges",
+    "ipv4_is_loopback": "IPv4 loopback property",
+    "ipv4_is_multicast": "IPv4 multicast property",
+    "domain_label_count": "DNS label count only for domain or URL hostname; 0 for IP types"
+  }
+}

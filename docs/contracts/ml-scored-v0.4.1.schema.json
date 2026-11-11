@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://soclab.local/schemas/ml-scored-v0.4.1.schema.json",
+  "title": "SOC Lab Random Forest score envelope v0.4.1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "result_id",
+    "trace_id",
+    "wazuh_event_id",
+    "ioc_id",
+    "ioc_type",
+    "normalized_value",
+    "prediction",
+    "model",
+    "features",
+    "inference_latency_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "0.4.1"
+    },
+    "result_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "trace_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "wazuh_event_id": {
+      "type": "string"
+    },
+    "ioc_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "ioc_type": {
+      "enum": [
+        "ipv4",
+        "ipv6",
+        "domain",
+        "url"
+      ]
+    },
+    "normalized_value": {
+      "type": "string"
+    },
+    "prediction": {
+      "type": "object",
+      "required": [
+        "class",
+        "malicious_probability",
+        "class_probabilities"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "benign",
+            "malicious"
+          ]
+        },
+        "malicious_probability": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "class_probabilities": {
+          "type": "object"
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "algorithm",
+        "validation_status"
+      ]
+    },
+    "features": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "names",
+        "values"
+      ]
+    },
+    "inference_latency_ms": {
+      "type": "number",
+      "minimum": 0
+    }
+  }
+}

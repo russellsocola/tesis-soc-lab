@@ -1,60 +1,42 @@
-# tesis-soc-lab — MVP 0.4.0
+# tesis-soc-lab — MVP 0.4.1
 
-**Feature pipeline + Random Forest trazable sobre la baseline Wazuh → Kafka → PostgreSQL validada.**
+**Feature semantics hardening sobre el pipeline Random Forest ya validado.**
 
-MVP 0.4 es acumulativo sobre MVP 0.3.1. Conserva Wazuh, el agente, Kafka, el ingest bridge, PostgreSQL y el normalizer, y agrega:
+MVP 0.4.1 es acumulativo sobre MVP 0.4. Conserva Wazuh, el agente, Kafka, PostgreSQL, el bridge, el normalizer y el scorer; únicamente corrige la semántica del vector de features antes de incorporar Mini-Batch K-Means.
 
-- `soclab-ml-scorer`;
-- extractor de características versionado (`0.4.0`);
-- `RandomForestClassifier` con artefacto y metadata reproducibles;
-- registro de modelos (`ml_models`);
-- persistencia de inferencias (`ml_results`);
-- topic `soc.ml.scored`;
-- trazabilidad `trace_id -> ioc_id -> model_version -> result_id`;
-- medición de latencia de inferencia;
-- prueba E2E `ml-test`.
+> El modelo sigue siendo un **engineering seed**. Su `validation_status` es `NOT_FOR_RESEARCH_CLAIMS`; sus métricas sintéticas no son resultados de tesis.
 
-> **Importante:** el RF incluido es un **engineering seed model** construido con datos sintéticos deterministas. Sirve para verificar software e integración. Está marcado como `NOT_FOR_RESEARCH_CLAIMS`; sus métricas sintéticas no son resultados de tesis.
+## Qué cambia
 
-## Arquitectura alcanzada
+- `feature_schema_version`: **0.4.1**.
+- `model_version`: **rf-0.1.1-engineering-seed**.
+- `domain_label_count` solo aplica a `domain` y al hostname de `url`.
+- Se elimina `ipv4_is_private`.
+- Se agregan propiedades explícitas de IPv4:
+  - `ipv4_is_rfc1918`;
+  - `ipv4_is_global`;
+  - `ipv4_is_documentation`;
+  - `ipv4_is_loopback`;
+  - `ipv4_is_multicast`.
+- Vector: **28 features**.
+- Consumer group RF: `soclab-rf-v0.4.1`.
+
+## Por qué
+
+La ejecución validada de MVP 0.4 mostró que `203.0.113.222` producía `domain_label_count=4` y `ipv4_is_private=1`. El primer valor confundía octetos con labels DNS; el segundo heredaba la semántica amplia de `ipaddress.is_private`, que no equivale estrictamente a RFC1918.
+
+MVP 0.4.1 elimina esas ambigüedades antes de reutilizar el vector en Random Forest y Mini-Batch K-Means.
+
+## Arquitectura
 
 ```text
-controlled log
-    |
-    v
-Wazuh Agent -> Wazuh Manager -> rules/L1 correlation
-                                   |
-                                   v
-                              alerts.json
-                                   |
-                                   v
-                            ingest bridge
-                                   |
-                                   v
-                         Kafka: soc.alerts.raw
-                                   |
-                                   v
-                              normalizer
-                              /        \
-                             v          v
-                       PostgreSQL   Kafka: soc.ioc.normalized
-                                         |
-                                         v
-                                  feature extractor
-                                         |
-                                         v
-                                  Random Forest
-                                  /             \
-                                 v               v
-                           PostgreSQL       Kafka: soc.ml.scored
+Wazuh -> soc.alerts.raw -> Normalizer -> soc.ioc.normalized
+                                      -> PostgreSQL
+
+soc.ioc.normalized -> Feature Extractor 0.4.1 -> Random Forest rf-0.1.1
+                                                -> PostgreSQL ml_results
+                                                -> soc.ml.scored
 ```
-
-## Baseline ya validada
-
-- MVP 0.2: Wazuh → Kafka validado E2E.
-- MVP 0.3.1: dos eventos con la misma IPv4 produjeron **1 IoC + 2 observaciones**, con persistencia y trazabilidad correctas.
-
-Ver `docs/evidence/MVP-0.3.1-validated-2026-11-06.md`.
 
 ## Versiones fijadas
 
@@ -65,149 +47,135 @@ Ver `docs/evidence/MVP-0.3.1-validated-2026-11-06.md`.
 - Psycopg: **3.3.6**
 - scikit-learn: **1.9.1**
 
-## Si MVP 0.3.1 ya está ejecutándose
+## Uso sobre tu stack 0.4 existente
 
-No borres contenedores, topics ni volúmenes.
-
-Extrae este ZIP en una carpeta nueva y ejecuta:
+No borres contenedores, topics ni volúmenes. Extrae el ZIP y ejecuta:
 
 ```powershell
 python soclab.py test-ml
+python soclab.py feature-check
 python soclab.py platform-up
 python soclab.py status
 python soclab.py model-info
-python soclab.py ml-logs
 python soclab.py ml-test
 python soclab.py ml-peek
+python soclab.py kafka-peek --topic soc.ml.scored --tail 3
 ```
 
-`platform-up` aplica de forma idempotente la migración `002_ml_schema.sql` sobre el volumen PostgreSQL existente y luego agrega el scorer.
+`platform-up` reutiliza PostgreSQL y Kafka existentes. El nuevo modelo queda registrado como otra versión; los resultados 0.4.0 no se eliminan.
 
-## Prueba principal
+## Criterios de aceptación
+
+### Pruebas locales
+
+```powershell
+python soclab.py test-ml
+```
+
+Debe terminar con **7 tests OK**.
+
+También puedes imprimir la semántica corregida sin Docker:
+
+```powershell
+python soclab.py feature-check
+```
+
+### Metadatos
+
+```powershell
+python soclab.py model-info
+```
+
+Debe mostrar:
+
+```text
+model_version = rf-0.1.1-engineering-seed
+feature_schema_version = 0.4.1
+validation_status = NOT_FOR_RESEARCH_CLAIMS
+```
+
+### Prueba E2E
 
 ```powershell
 python soclab.py ml-test
 ```
 
-La prueba genera un SSH fallido con una IPv4 reservada para documentación y espera:
-
-```text
-Wazuh
- -> soc.alerts.raw
- -> normalizer
- -> soc.ioc.normalized
- -> feature extractor
- -> Random Forest
- -> ml_results
- -> soc.ml.scored
-```
-
-Criterio de cierre:
+Criterio:
 
 ```text
 [OK] End-to-end Random Forest scoring verified.
 ```
 
-El comando imprime:
+### Semántica esperada para TEST-NET-3
 
-- `trace_id`;
-- `wazuh event_id`;
-- `ioc_id`;
-- `result_id`;
-- `model_version`;
-- clase;
-- `malicious_probability`;
-- `feature_schema_version`;
-- `inference_latency_ms`.
-
-## Comandos nuevos
-
-### Metadatos del modelo
-
-```powershell
-python soclab.py model-info
-```
-
-### Resultados persistidos
-
-```powershell
-python soclab.py ml-peek --limit 10
-```
-
-### Logs del scorer
-
-```powershell
-python soclab.py ml-logs --tail 160
-```
-
-### Mensajes Kafka ML
-
-```powershell
-python soclab.py kafka-peek --topic soc.ml.scored --tail 3
-```
-
-### Pruebas locales del feature extractor
-
-```powershell
-python soclab.py test-ml
-```
-
-## Modelo de datos agregado
-
-### `ml_models`
-
-Conserva nombre, versión, algoritmo, feature schema, modalidad de entrenamiento, estado de validación y metadata del artefacto.
-
-### `ml_results`
-
-Conserva una inferencia por `(ioc_id, trace_id, model_version)`:
-
-- clase predicha;
-- probabilidad `malicious`;
-- features utilizadas;
-- versión del esquema;
-- latencia;
-- payload completo.
-
-## Feature schema 0.4.0
-
-El vector inicial contiene características reproducibles de ingeniería:
-
-- tipo de IoC;
-- longitud y entropía;
-- ratios de dígitos/letras/especiales;
-- estructura léxica;
-- estadísticos de IPv4;
-- labels/path/query para dominios/URLs;
-- nivel de regla Wazuh;
-- número de observaciones.
-
-Este vector **no se declara definitivo para la evaluación científica**. El feature set experimental deberá justificarse, congelarse y versionarse junto al dataset real de evaluación.
-
-## Modelo semilla
-
-Durante el build de `soclab-ml-scorer` se entrena un Random Forest determinista (`random_state=42`) con ejemplos sintéticos de ingeniería. Su único propósito es validar:
-
-- carga de modelo;
-- feature pipeline;
-- `predict`/`predict_proba`;
-- persistencia;
-- topic de salida;
-- latencia;
-- versionado.
-
-El metadata declara:
+En el payload de una IP `203.0.113.x`:
 
 ```text
-validation_status = NOT_FOR_RESEARCH_CLAIMS
+ipv4_is_rfc1918      = 0
+ipv4_is_global       = 0
+ipv4_is_documentation= 1
+ipv4_is_loopback     = 0
+ipv4_is_multicast    = 0
+domain_label_count   = 0
 ```
 
-No utilizar sus Accuracy/F1 internas en el documento académico como resultados del proyecto.
-
-## Evidencias
-
-Completa:
+Para `192.168.x.x`:
 
 ```text
-docs/evidence/MVP-0.4-evidence-template.md
+ipv4_is_rfc1918      = 1
+ipv4_is_documentation= 0
+domain_label_count   = 0
 ```
+
+## Feature schema 0.4.1
+
+El vector contiene 28 características:
+
+```text
+type_ipv4
+type_ipv6
+type_domain
+type_url
+length
+entropy
+digit_ratio
+alpha_ratio
+special_ratio
+dot_count
+hyphen_count
+slash_count
+question_count
+colon_count
+percent_count
+unique_char_ratio
+ipv4_octet_mean
+ipv4_octet_std
+ipv4_is_rfc1918
+ipv4_is_global
+ipv4_is_documentation
+ipv4_is_loopback
+ipv4_is_multicast
+domain_label_count
+url_path_depth
+url_query_param_count
+rule_level
+observation_count
+```
+
+Las características que no corresponden al tipo de IoC se expresan como 0. Esto facilita interpretación y permite que RF y el futuro MBK consuman el mismo contrato base.
+
+## Dataset semilla
+
+El dataset de ingeniería continúa siendo sintético y determinista. Para evitar que las nuevas categorías de dirección funcionen como un proxy trivial de etiqueta, los ejemplos IPv4 de ambas clases mezclan rangos RFC1918 y TEST-NET.
+
+Esto **no convierte el dataset en evidencia científica**. Solo evita una asociación artificial innecesaria durante pruebas de integración.
+
+## Evidencia
+
+- Validación del MVP anterior: `docs/evidence/MVP-0.4-validated-2026-11-06.md`.
+- Plantilla de esta versión: `docs/evidence/MVP-0.4.1-evidence-template.md`.
+- Decisión arquitectónica: `docs/adr/ADR-0007-feature-semantics-hardening.md`.
+
+## Siguiente incremento
+
+MVP 0.5 incorporará Mini-Batch K-Means consumiendo **el mismo feature schema 0.4.1**, con artefacto versionado, cluster, distancia al centroide y señal normalizada complementaria al Random Forest.

@@ -112,7 +112,7 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_INPUT_TOPIC: soc.ioc.normalized
       KAFKA_OUTPUT_TOPIC: soc.ml.scored
-      KAFKA_GROUP_ID: soclab-rf-v0.4
+      KAFKA_GROUP_ID: soclab-rf-v0.4.1
       DATABASE_URL: postgresql://${POSTGRES_USER:-soclab}:${POSTGRES_PASSWORD:-soclab_dev_only}@postgres:5432/${POSTGRES_DB:-soclab}
       MODEL_PATH: /app/model/model.joblib
       MODEL_METADATA_PATH: /app/model/metadata.json

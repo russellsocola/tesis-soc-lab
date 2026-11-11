@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""SOC Lab incremental bootstrap CLI — MVP 0.4.
+"""SOC Lab incremental bootstrap CLI — MVP 0.4.1.
 
 MVP 0.1: reproducible Wazuh laboratory baseline.
 MVP 0.2.3: Wazuh alerts -> project-owned bridge -> Apache Kafka.
 MVP 0.3.1: normalized IoCs -> PostgreSQL + Kafka.
-MVP 0.4.0: feature extraction + Random Forest engineering scoring.
+MVP 0.4.1: feature-semantics hardening + Random Forest engineering scoring.
 
 Wazuh remains the L1 SIEM/correlation boundary. Kafka transports project-owned
 envelopes, while PostgreSQL stores operational state for the prototype.
@@ -232,7 +232,7 @@ def preflight_pipeline() -> list[str]:
     return problems
 
 def doctor(_: argparse.Namespace) -> int:
-    print("SOC Lab doctor — MVP 0.4.0")
+    print("SOC Lab doctor — MVP 0.4.1")
     print(f"OS: {platform.platform()}")
     print(f"Python: {sys.version.split()[0]}")
     print(f"Pinned Wazuh: {VERSION}")
@@ -767,7 +767,7 @@ def apply_postgres_migration(path: Path) -> int:
 
 
 def platform_up(_: argparse.Namespace) -> int:
-    """Start the cumulative MVP 0.4 platform without recreating Wazuh/agent."""
+    """Start the cumulative MVP 0.4.1 platform without recreating Wazuh/agent."""
     if not docker_compose_ok():
         raise SystemExit("Docker Compose is required.")
     volume = discover_wazuh_logs_volume()
@@ -1037,6 +1037,38 @@ def test_ml(_: argparse.Namespace) -> int:
     )
     return cp.returncode
 
+def feature_check(_: argparse.Namespace) -> int:
+    service = ROOT / "services" / "ml_scorer"
+    sys.path.insert(0, str(service))
+    try:
+        from feature_extractor import FEATURE_SCHEMA_VERSION, extract_feature_dict
+    finally:
+        try:
+            sys.path.remove(str(service))
+        except ValueError:
+            pass
+
+    samples = [
+        ("TEST-NET-3", "ipv4", "203.0.113.222"),
+        ("RFC1918", "ipv4", "192.168.10.5"),
+        ("Domain", "domain", "sub.example.com"),
+        ("URL", "url", "https://example.com/a/b?x=1&y=2"),
+    ]
+    keys = [
+        "ipv4_is_rfc1918", "ipv4_is_global", "ipv4_is_documentation",
+        "ipv4_is_loopback", "ipv4_is_multicast", "domain_label_count",
+    ]
+    print(f"Feature schema: {FEATURE_SCHEMA_VERSION}")
+    for label, ioc_type, value in samples:
+        d = extract_feature_dict({
+            "ioc": {"type": ioc_type, "normalized_value": value, "observation_count": 1},
+            "provenance": {"rule_level": 5},
+        })
+        print(f"\n{label}: {value}")
+        for key in keys:
+            print(f"  {key}: {d[key]}")
+    return 0
+
 def normalizer_logs(args: argparse.Namespace) -> int:
     run(["docker", "logs", "--tail", str(args.tail), NORMALIZER_CONTAINER], check=False)
     return 0
@@ -1256,7 +1288,7 @@ def reset(args: argparse.Namespace) -> int:
         shutil.rmtree(VENDOR)
     if SYNTHETIC_LOG.exists():
         SYNTHETIC_LOG.unlink()
-    print("[OK] Local MVP 0.4 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
+    print("[OK] Local MVP 0.4.1 runtime state reset. External Wazuh volumes are not removed by the platform stack.")
     return 0
 
 
@@ -1276,7 +1308,7 @@ def test_bridge(_: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.4.0")
+    p = argparse.ArgumentParser(description="SOC Lab incremental sandbox — MVP 0.4.1")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="Check local prerequisites").set_defaults(func=doctor)
@@ -1293,7 +1325,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.set_defaults(func=logs)
 
     sub.add_parser("kafka-up", help="Start/repair Kafka + Wazuh ingest bridge only").set_defaults(func=kafka_up)
-    sub.add_parser("platform-up", help="Start cumulative MVP 0.4: Kafka, PostgreSQL, normalizer and Random Forest scorer").set_defaults(func=platform_up)
+    sub.add_parser("platform-up", help="Start cumulative MVP 0.4.1: hardened feature semantics + Random Forest scorer").set_defaults(func=platform_up)
     sub.add_parser("kafka-topics", help="Describe Kafka topics").set_defaults(func=kafka_topics)
 
     kp = sub.add_parser("kafka-peek", help="Read recent values from a sandbox Kafka topic")
@@ -1340,6 +1372,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("test-bridge", help="Run local envelope unit tests").set_defaults(func=test_bridge)
     sub.add_parser("test-normalizer", help="Run local IoC normalization unit tests").set_defaults(func=test_normalizer)
     sub.add_parser("test-ml", help="Run local ML feature extraction unit tests").set_defaults(func=test_ml)
+    sub.add_parser("feature-check", help="Print the hardened feature semantics for representative IoCs").set_defaults(func=feature_check)
     sub.add_parser("down", help="Stop locally managed stacks without deleting volumes").set_defaults(func=down)
 
     rp = sub.add_parser("reset", help="Delete locally managed runtime volumes and vendor checkout")

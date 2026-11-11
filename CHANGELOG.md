@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1 — Feature semantics hardening
+
+- Versiona el feature schema a `0.4.1`.
+- Corrige `domain_label_count`: ahora solo se calcula para dominios o hostname de URLs; IPv4/IPv6 devuelven 0.
+- Reemplaza el ambiguo `ipv4_is_private` por `ipv4_is_rfc1918`.
+- Agrega `ipv4_is_documentation`, `ipv4_is_loopback` e `ipv4_is_multicast`; conserva `ipv4_is_global`.
+- El vector pasa de 25 a 28 features.
+- Regenera el engineering seed como `rf-0.1.1-engineering-seed`.
+- Cambia el consumer group RF a `soclab-rf-v0.4.1` para separar el nuevo schema del histórico 0.4.0.
+- Agrega pruebas de regresión semántica para TEST-NET, RFC1918, loopback, multicast, dominios y URLs.
+- Agrega contrato `ml-scored-v0.4.1` y ADR-0007.
+- Registra la validación local de MVP 0.4 y conserva sus resultados históricos en PostgreSQL.
+
 ## 0.4.0 — Feature pipeline + Random Forest engineering scorer
 
 - Agrega `soclab-ml-scorer`.

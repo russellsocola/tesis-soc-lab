@@ -16,7 +16,7 @@ from sklearn.model_selection import train_test_split
 from feature_extractor import FEATURE_NAMES, FEATURE_SCHEMA_VERSION, extract_feature_vector
 
 MODEL_NAME = "soclab-random-forest"
-MODEL_VERSION = "rf-0.1.0-engineering-seed"
+MODEL_VERSION = "rf-0.1.1-engineering-seed"
 RANDOM_STATE = 42
 
 
@@ -45,7 +45,12 @@ def build_seed_dataset(n_per_class: int = 350) -> tuple[np.ndarray, np.ndarray]:
         rule_level = rng.randint(1, 4)
         obs = rng.randint(1, 3)
         if kind == "ipv4":
-            value = f"192.168.{rng.randint(0, 15)}.{rng.randint(2, 240)}"
+            # Mix RFC1918 and TEST-NET addresses across both classes so address class
+            # semantics do not become a trivial label proxy in the engineering seed.
+            if rng.random() < 0.5:
+                value = f"192.168.{rng.randint(0, 15)}.{rng.randint(2, 240)}"
+            else:
+                value = f"198.51.100.{rng.randint(1, 250)}"
         elif kind == "domain":
             value = rng.choice(benign_domains)
         else:
@@ -58,7 +63,10 @@ def build_seed_dataset(n_per_class: int = 350) -> tuple[np.ndarray, np.ndarray]:
         rule_level = rng.randint(5, 14)
         obs = rng.randint(1, 8)
         if kind == "ipv4":
-            value = f"203.0.113.{rng.randint(1, 250)}"
+            if rng.random() < 0.5:
+                value = f"10.10.{rng.randint(0, 15)}.{rng.randint(2, 240)}"
+            else:
+                value = f"203.0.113.{rng.randint(1, 250)}"
         elif kind == "domain":
             value = rng.choice(risky_domains) + str(rng.randint(0, 99))
         else:

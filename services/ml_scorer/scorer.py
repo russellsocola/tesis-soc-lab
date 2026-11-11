@@ -18,7 +18,7 @@ from feature_extractor import FEATURE_NAMES, FEATURE_SCHEMA_VERSION, extract_fea
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 INPUT_TOPIC = os.getenv("KAFKA_INPUT_TOPIC", "soc.ioc.normalized")
 OUTPUT_TOPIC = os.getenv("KAFKA_OUTPUT_TOPIC", "soc.ml.scored")
-GROUP_ID = os.getenv("KAFKA_GROUP_ID", "soclab-rf-v0.4")
+GROUP_ID = os.getenv("KAFKA_GROUP_ID", "soclab-rf-v0.4.1")
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://soclab:soclab_dev_only@postgres:5432/soclab")
 MODEL_PATH = Path(os.getenv("MODEL_PATH", "/app/model/model.joblib"))
 MODEL_METADATA_PATH = Path(os.getenv("MODEL_METADATA_PATH", "/app/model/metadata.json"))
@@ -119,7 +119,7 @@ def score_message(model: object, metadata: dict, message: dict) -> dict:
         f"soclab:ml:{ioc.get('ioc_id')}:{message.get('trace_id')}:{metadata['model_version']}"
     ))
     return {
-        "schema_version": "0.4.0",
+        "schema_version": "0.4.1",
         "result_id": result_id,
         "trace_id": str(message.get("trace_id")),
         "wazuh_event_id": str(message.get("wazuh_event_id")),
