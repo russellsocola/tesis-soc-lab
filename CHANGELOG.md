@@ -1,3 +1,12 @@
+## 0.12.0 — 2026-11-28
+
+- Añade la demo live de CUS-3, que captura el input normalizado exacto desde Kafka y verifica la misma pareja `trace_id + ioc_id`.
+- Contrasta los resultados de los seeds RF y MBK en Kafka y PostgreSQL, con igualdad exacta de las 28 features del schema `0.4.1`.
+- Verifica que Priority Engine referencia los resultados RF y MBK exactos mediante `rf_result_id` y `cluster_result_id`.
+- Añade una prueba controlada de RF ausente: tras el timeout, Priority Engine no crea ni publica una prioridad.
+- Añade 16 pruebas de CUS-3. Suite offline completa: 107/107.
+- Conserva RF, MBK y Priority Engine sin cambios ni reentrenamiento. Se mantiene `NOT_FOR_RESEARCH_CLAIMS`.
+
 ## 0.11.0 — 2026-11-28
 
 - Añade la demo live CUS-2 con la correlación nativa de Wazuh 5710 → 5712.

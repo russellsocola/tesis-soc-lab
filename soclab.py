@@ -38,6 +38,7 @@ import webbrowser
 from pathlib import Path
 
 from tools import cus2_demo as cus2
+from tools import cus3_demo as cus3
 from tools.tv2_demo import demo_source_ips, source_network_label
 
 if os.name == "nt":
@@ -1232,18 +1233,18 @@ def _cus2_read(command: list[str], label: str, *, allowed: tuple[int, ...] = (0,
     return result.stdout
 
 
-def _cus2_kafka_offsets() -> dict[int, int]:
+def _cus2_kafka_offsets(topic: str = RAW_TOPIC) -> dict[int, int]:
     output = _cus2_read(
         ["exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-get-offsets.sh", "--bootstrap-server",
-         "localhost:9092", "--topic", RAW_TOPIC, "--time", "-1"], "Kafka",
+         "localhost:9092", "--topic", topic, "--time", "-1"], "Kafka",
     )
     offsets = {}
     for line in output.splitlines():
         parts = line.split(":")
-        if len(parts) == 3 and parts[0] == RAW_TOPIC:
+        if len(parts) == 3 and parts[0] == topic:
             offsets[int(parts[1])] = int(parts[2])
     if not offsets:
-        raise RuntimeError(f"Kafka: no se obtuvieron offsets de {RAW_TOPIC}")
+        raise RuntimeError(f"Kafka: no se obtuvieron offsets de {topic}")
     return offsets
 
 
@@ -1457,6 +1458,188 @@ def cus2_demo(args: argparse.Namespace) -> int:
         print("\n[OK] CUS-2 END-TO-END VERIFIED")
         return 0
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"[FAIL] {stage}: {exc}")
+        return 2
+
+
+def _cus3_preflight(agent_name: str | None):
+    # Shared laboratory preflight also aborts if CU-07 is active in AWS_SES mode.
+    _, agent_id, log_dir, _ = _cus2_preflight(agent_name)
+    for container, label in ((ML_SCORER_CONTAINER, "Random Forest"), (MBK_CLUSTERER_CONTAINER, "MBK"),
+                             (PRIORITY_ENGINE_CONTAINER, "Priority Engine")):
+        state = _cus2_read(["inspect", "--format",
+                            "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
+                            container], label).strip()
+        if state not in {"running", "healthy"}:
+            raise RuntimeError(f"{label}: estado {state!r}")
+        print(f"  {label:<24} OK")
+    for table in ("ml_results", "cluster_results", "priority_results"):
+        _cus2_postgres(f"SELECT 1 FROM {table} LIMIT 0")
+    return agent_id, log_dir
+
+
+def _cus3_one(rows, label: str):
+    values = list(rows)
+    if len(values) > 1:
+        raise ValueError(f"{label}: mas de una evidencia coincide con la observacion")
+    return values[0] if values else None
+
+
+def _cus3_source(marker: str, ip: str, agent_id: str, started: dt.datetime) -> dict | None:
+    # Marker, IP, agent ID and date are generated or validated by the preflight.
+    if not re.fullmatch(r"cus3-[0-9a-f]+-e01", marker) or not agent_id.isdecimal():
+        raise ValueError("Marcador o agente invalido")
+    sql = f"""
+        SELECT json_build_object(
+            'trace_id', e.trace_id, 'wazuh_event_id', e.wazuh_event_id, 'ioc_id', i.ioc_id,
+            'ioc_type', i.ioc_type, 'normalized_value', i.normalized_value, 'rule_id', e.rule_id,
+            'rule_level', e.rule_level, 'rule_description', e.rule_description, 'agent_id', e.agent_id,
+            'observed_at', e.observed_at, 'observation_total',
+            (SELECT COUNT(*) FROM ioc_observations all_iocs WHERE all_iocs.event_pk=e.event_pk))
+        FROM soc_events e
+        JOIN ioc_observations o ON o.event_pk=e.event_pk
+        JOIN iocs i ON i.ioc_id=o.ioc_id
+        WHERE split_part(split_part(e.full_log, 'invalid user ', 2), ' ', 1)='{marker}'
+          AND i.normalized_value='{ip}' AND e.agent_id='{agent_id}'
+          AND e.observed_at >= '{started.isoformat()}'::timestamptz
+    """
+    return _cus3_one(cus2.json_objects(_cus2_postgres(sql)), "Observacion Wazuh")
+
+
+def _cus3_kafka_since(topic: str, cursors: dict[int, int]):
+    end = _cus2_kafka_offsets(topic)
+    if end.keys() != cursors.keys():
+        raise RuntimeError(f"{topic}: las particiones cambiaron durante la corrida")
+    for partition, start in cursors.items():
+        count = end[partition] - start
+        if not 0 <= count <= 5000:
+            raise RuntimeError(f"{topic}: rango de offsets fuera de los limites de la demo")
+        if not count:
+            continue
+        output = _cus2_read(
+            ["exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server",
+             "localhost:9092", "--topic", topic, "--partition", str(partition), "--offset", str(start),
+             "--command-property", "enable.auto.commit=false", "--max-messages", str(count),
+             "--timeout-ms", "2500", "--formatter-property", "print.partition=true",
+             "--formatter-property", "print.offset=true"], f"Lectura {topic}",
+        )
+        for record in cus3.records(topic, output):
+            if record.partition != partition:
+                raise ValueError(f"{topic}: particion inesperada en el lector")
+            if start <= record.offset < end[partition]:
+                cursors[partition] = max(cursors[partition], record.offset + 1)
+                yield record
+
+
+def _cus3_pair(topic: str, cursors: dict[int, int], source: dict, timeout: int, *, table: str | None = None):
+    trace, ioc, _ = cus3.identity(source)
+    trace, ioc = str(uuid.UUID(trace)), str(uuid.UUID(ioc))
+    kafka = None
+    row = None
+
+    def read():
+        nonlocal kafka, row
+        for candidate in _cus3_kafka_since(topic, cursors):
+            if cus3.identity(candidate.payload)[:2] != (trace, ioc):
+                continue
+            if kafka and candidate.payload != kafka.payload:
+                raise ValueError(f"{topic}: mensajes diferentes para la misma observacion")
+            kafka = kafka or candidate
+        if table:
+            sql = (f"SELECT to_jsonb(r) FROM {table} r WHERE "
+                   f"r.trace_id='{trace}'::uuid AND r.ioc_id='{ioc}'::uuid")
+            row = _cus3_one(cus2.json_objects(_cus2_postgres(sql)), table)
+        return (kafka, row) if kafka and (row is not None or table is None) else None
+
+    try:
+        return cus2.wait_for(read, timeout)
+    except TimeoutError as exc:
+        kafka_state = "presente" if kafka else "ausente"
+        sql_state = "presente" if row else "ausente"
+        detail = f"Kafka {kafka_state}" if not table else f"Kafka {kafka_state}, PostgreSQL {sql_state}"
+        raise ValueError(f"{topic}: evidencia incompleta ({detail})") from exc
+
+
+def cus3_demo(args: argparse.Namespace) -> int:
+    run_id = uuid.uuid4().hex[:12]
+    run_tag = f"cus3-{run_id}"
+    marker = f"{run_tag}-e01"
+    ip = cus2.sources(run_id)[0]
+    print("=" * 72)
+    print("CUS-3 - CLASIFICAR IoC Y GENERAR SENAL ANALITICA")
+    print("=" * 72)
+    print(f"{run_tag} | TEST-NET | {cus3.SCOPE} | {cus3.VALIDATION}")
+    stage = "Preflight"
+    try:
+        agent_id, log_dir = _cus3_preflight(args.agent_name)
+        schema = json.loads((ROOT / "docs/contracts/feature-schema-v0.4.1.json").read_text(encoding="utf-8"))
+        cus3.require(schema["schema_version"] == cus3.SCHEMA, "Contrato de features inesperado")
+        topics = (NORMALIZED_TOPIC, ML_SCORED_TOPIC, ML_CLUSTERED_TOPIC, PRIORITIZED_TOPIC)
+        cursors = {topic: _cus2_kafka_offsets(topic) for topic in topics}
+
+        stage = "[1/5] Input normalizado"
+        print(stage)
+        started = dt.datetime.now(dt.timezone.utc)
+        append_synthetic_event(username=marker, srcip=ip, log_dir=log_dir)
+        source = cus2.wait_for(lambda: _cus3_source(marker, ip, agent_id, started), args.timeout)
+        cus3.require(source["observation_total"] == 1, "Se esperaba un unico IoC para la traza de la demo")
+        normalized, _ = _cus3_pair(NORMALIZED_TOPIC, cursors[NORMALIZED_TOPIC], source, args.timeout)
+        cus3.verify_normalized(normalized.payload, source)
+        print(f"  trace_id={source['trace_id']} ioc_id={source['ioc_id']} wazuh_event_id={source['wazuh_event_id']}")
+        print(f"  Kafka topic={normalized.topic} partition={normalized.partition} offset={normalized.offset}")
+        print(f"  Input Kafka exacto: {normalized.raw_value}")
+        print(f"  Feature schema={cus3.SCHEMA} | feature count esperado={cus3.COUNT}")
+        print("  RESULT: PASS")
+
+        stage = "[2/5] Random Forest"
+        print(stage)
+        rf_event, rf_row = _cus3_pair(ML_SCORED_TOPIC, cursors[ML_SCORED_TOPIC], source, args.timeout,
+                                     table="ml_results")
+        rf = cus3.verify_model(rf_event, rf_row, source, cus3.RF)
+        print(f"  Kafka topic={rf_event.topic} partition={rf_event.partition} offset={rf_event.offset}")
+        print(f"  {rf['result_id']} | {rf['model']['version']} | {rf['model']['algorithm']}")
+        print(f"  {rf['prediction']} | {rf['inference_latency_ms']} ms | scored_at={rf_row['scored_at']}")
+        print(f"  Feature schema={rf['features']['schema_version']} | 28 nombres y valores")
+        print("  malicious_probability no esta calibrada cientificamente.")
+        print("  Kafka + PostgreSQL: PASS")
+
+        stage = "[3/5] Mini-Batch K-Means"
+        print(stage)
+        mbk_event, mbk_row = _cus3_pair(ML_CLUSTERED_TOPIC, cursors[ML_CLUSTERED_TOPIC], source, args.timeout,
+                                       table="cluster_results")
+        mbk = cus3.verify_model(mbk_event, mbk_row, source, cus3.MBK)
+        print(f"  Kafka topic={mbk_event.topic} partition={mbk_event.partition} offset={mbk_event.offset}")
+        print(f"  {mbk['result_id']} | {mbk['model']['version']} | {mbk['model']['algorithm']}")
+        print(f"  {mbk['clustering']} | {mbk['inference_latency_ms']} ms | clustered_at={mbk_row['clustered_at']}")
+        print(f"  Feature schema={mbk['features']['schema_version']} | 28 nombres y valores")
+        print("  Features persistidas: vector previo al escalado. Distancia: espacio estandarizado.")
+        print("  anomaly_signal es una senal de ingenieria, no una probabilidad calibrada.")
+        print("  Kafka + PostgreSQL: PASS")
+
+        stage = "[4/5] Consistencia de features"
+        print(stage)
+        ordered = cus3.verify_features(rf, mbk, schema["features"])
+        if args.show_features:
+            print("  index | feature_name | RF value | MBK value | match")
+            for index, (name, value) in enumerate(ordered, start=1):
+                print(f"  {index:02d} | {name} | {value} | {mbk['features']['values'][name]} | YES")
+        print(f"  Schemas RF/MBK: {cus3.SCHEMA} / {cus3.SCHEMA} | 28/28 identicas")
+        print("  RESULT: PASS")
+
+        stage = "[5/5] Union analitica / Priority Engine"
+        print(stage)
+        priority_event, priority_row = _cus3_pair(PRIORITIZED_TOPIC, cursors[PRIORITIZED_TOPIC], source,
+                                                 args.timeout, table="priority_results")
+        result = cus3.verify_priority(priority_event, priority_row, source, rf_row, mbk_row)
+        print(f"  Kafka topic={priority_event.topic} partition={priority_event.partition} offset={priority_event.offset}")
+        print(f"  RF result_id={priority_row['rf_result_id']} MBK result_id={priority_row['cluster_result_id']}")
+        print(f"  Wazuh: {result['inputs']['wazuh']}")
+        priority = result["priority"]
+        print(f"  score={priority['score']} level={priority['level']} policy={priority['policy_version']}")
+        print("  Kafka + PostgreSQL: PASS")
+        print(f"[OK] CUS-3 ANALYTIC SIGNAL VERIFIED | {cus3.SCOPE} | {cus3.VALIDATION}")
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         print(f"[FAIL] {stage}: {exc}")
         return 2
 
@@ -3057,6 +3240,13 @@ def build_parser() -> argparse.ArgumentParser:
     c2demo.add_argument("--timeout", type=int, default=90, choices=range(1, 301), metavar="1..300",
                         help="Seconds to wait for evidence per stage, before the fixed negative observation window")
     c2demo.set_defaults(func=cus2_demo)
+
+    c3demo = sub.add_parser("cus3-demo", help="Verify the RF, MBK and priority pipeline (laboratory)")
+    c3demo.add_argument("--agent-name", help="Registered Wazuh agent name")
+    c3demo.add_argument("--timeout", type=int, default=90, choices=range(1, 301), metavar="1..300",
+                        help="Seconds to wait for evidence per stage")
+    c3demo.add_argument("--show-features", action="store_true", help="Show all 28 feature pairs")
+    c3demo.set_defaults(func=cus3_demo)
 
     tshow = sub.add_parser("trace-show", help="Show Wazuh -> IoC -> PostgreSQL traceability for one trace_id")
     tshow.add_argument("trace_id")

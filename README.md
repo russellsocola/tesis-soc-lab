@@ -1,4 +1,17 @@
-# tesis-soc-lab — MVP 0.11.0
+# tesis-soc-lab — MVP 0.12.0
+
+## CUS-3 — Clasificar IoC y generar señal analítica
+
+La demo `python soclab.py cus3-demo --show-features` captura el mensaje exacto de `soc.ioc.normalized` y verifica una observación por `trace_id + ioc_id`. Contrasta Kafka con PostgreSQL a lo largo del flujo.
+
+- **Random Forest:** `rf-0.1.1-engineering-seed`, algoritmo `RandomForestClassifier`.
+- **Mini-Batch K-Means:** `mbk-0.1.0-engineering-seed`, algoritmo `MiniBatchKMeans`.
+- **Features:** las 28 entradas de RF y MBK deben coincidir en nombre, orden y valor bajo el feature schema `0.4.1`.
+- **Prioridad:** la demo comprueba que Priority Engine referencia exactamente los `rf_result_id` y `cluster_result_id` verificados.
+
+Alcance `LAB_ENGINEERING`. Los modelos mantienen `NOT_FOR_RESEARCH_CLAIMS`. `malicious_probability` y `anomaly_signal` se usan como señales de ingeniería.
+
+[Runbook CUS-3](docs/demo/TV2-CUS3-LIVE-DEMO.md) · [Ficha de evidencia CUS-3](docs/evidence/TV2/TV2-CUS3-evidence.md)
 
 ## CUS-2 — Correlación temporal nativa de Wazuh
 

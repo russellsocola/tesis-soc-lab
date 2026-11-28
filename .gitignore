@@ -53,3 +53,6 @@ infra/platform/pin.env
 /evidence/cus2/cus2-live-*.txt
 /evidence/cus2-logtest-positive.txt
 /evidence/cus2-logtest-negative-source.txt
+
+# Release 0.12.0 — raw CUS-3 laboratory captures
+/evidence/cus3/cus3-live-*.txt
