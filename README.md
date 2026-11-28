@@ -1,4 +1,20 @@
-# tesis-soc-lab — MVP 0.10.2
+# tesis-soc-lab — MVP 0.11.0
+
+## CUS-2 — Correlación temporal nativa de Wazuh
+
+Wazuh 4.14.9 clasifica los intentos SSH con usuario inválido mediante la regla base 5710 y genera una alerta correlacionada 5712 de nivel 10. La regla nativa usa frequency=8, timeframe=120 segundos y la misma IP de origen (srcip).
+
+- **Positivo.** Ocho eventos de una IP TEST-NET. Los siete antecedentes e01–e07 aparecen en previous_output y e08 es el disparador en full_log.
+- **Negativo.** Cuatro eventos por cada una de dos IP TEST-NET. Se verificaron las ocho alertas base y cero correlaciones 5712.
+- **Trazabilidad.** Wazuh alerts.json → Kafka soc.alerts.raw → PostgreSQL soc_events. Se conserva el ID del evento Wazuh y el trace_id del envelope.
+
+La demo se ejecuta con python soclab.py cus2-demo y se limita a TEST-NET y LAB_ENGINEERING. Los modelos RF y Mini-Batch K-Means y la política de prioridad conservan NOT_FOR_RESEARCH_CLAIMS.
+
+**Limitación conocida.** El filtro de timestamps de las alertas tiene un límite inferior desde el inicio de la corrida. La observación está acotada por la espera de cada etapa y los marcadores, pero el filtro no incluye un límite superior explícito para el timestamp del evento.
+
+[Demostración CUS-2](docs/demo/TV2-CUS2-LIVE-DEMO.md) · [Evidencia CUS-2](docs/evidence/TV2/TV2-CUS2-evidence.md)
+
+## CU-07 — Baseline MVP 0.10.2
 
 **Notificación automática CU-07, eventos de entrega SES y SLI/SLO provisionales de laboratorio.**
 

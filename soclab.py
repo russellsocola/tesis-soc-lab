@@ -37,6 +37,7 @@ import uuid
 import webbrowser
 from pathlib import Path
 
+from tools import cus2_demo as cus2
 from tools.tv2_demo import demo_source_ips, source_network_label
 
 if os.name == "nt":
@@ -479,8 +480,10 @@ def discover_running_agent_log_dir() -> Path | None:
     return None
 
 
-def append_synthetic_event(username: str = "soclab", srcip: str = "203.0.113.10") -> tuple[Path, str]:
-    log_dir = discover_running_agent_log_dir() or LAB_LOG_DIR
+def append_synthetic_event(
+    username: str = "soclab", srcip: str = "203.0.113.10", *, log_dir: Path | None = None,
+) -> tuple[Path, str]:
+    log_dir = log_dir or discover_running_agent_log_dir() or LAB_LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
     path = log_dir / "synthetic.log"
     now = dt.datetime.now().astimezone()
@@ -1219,6 +1222,243 @@ def trace_show(args: argparse.Namespace) -> int:
     print(f"transport:      {RAW_TOPIC} -> {NORMALIZED_TOPIC}")
     print(f"persistence:    PostgreSQL/{POSTGRES_DB} [OK]")
     return 0
+
+
+def _cus2_read(command: list[str], label: str, *, allowed: tuple[int, ...] = (0,)) -> str:
+    result = subprocess.run(["docker", *command], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=20, cwd=ROOT)
+    if result.returncode not in allowed:
+        raise RuntimeError(f"{label}: Docker devolvio {result.returncode}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _cus2_kafka_offsets() -> dict[int, int]:
+    output = _cus2_read(
+        ["exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-get-offsets.sh", "--bootstrap-server",
+         "localhost:9092", "--topic", RAW_TOPIC, "--time", "-1"], "Kafka",
+    )
+    offsets = {}
+    for line in output.splitlines():
+        parts = line.split(":")
+        if len(parts) == 3 and parts[0] == RAW_TOPIC:
+            offsets[int(parts[1])] = int(parts[2])
+    if not offsets:
+        raise RuntimeError(f"Kafka: no se obtuvieron offsets de {RAW_TOPIC}")
+    return offsets
+
+
+def _cus2_preflight(agent_name: str | None) -> tuple[str, str, Path, dict[int, int]]:
+    def containers(project: str, extra: list[str] = ()) -> list[str]:
+        return _cus2_read(["ps", "--filter", f"label=com.docker.compose.project={project}",
+                           *extra, "--format", "{{.Names}}"], f"Proyecto {project}").splitlines()
+
+    managers = containers(WAZUH_PROJECT, ["--filter", "label=com.docker.compose.service=wazuh.manager"])
+    if len(managers) != 1:
+        raise RuntimeError("Wazuh manager: se requiere un unico contenedor activo")
+    manager = managers[0]
+    image = _cus2_read(["inspect", "--format", "{{.Config.Image}}", manager], "Imagen Wazuh").strip()
+    if image.rsplit(":", 1)[-1] != "4.14.9":
+        raise RuntimeError(f"Wazuh manager: se requiere 4.14.9, imagen observada {image}")
+    # The status command reports optional disabled daemons with exit code 1.
+    processes = _cus2_read(["exec", manager, "/var/ossec/bin/wazuh-control", "status"],
+                           "Wazuh manager", allowed=(0, 1))
+    if not all(f"{name} is running" in processes for name in ("wazuh-analysisd", "wazuh-remoted")):
+        raise RuntimeError("Wazuh manager: analysisd/remoted no estan activos")
+    rules = _cus2_read(["exec", manager, "cat", "/var/ossec/ruleset/rules/0095-sshd_rules.xml"],
+                      "Reglas SSH")
+    if not cus2.native_rule_available(rules):
+        raise RuntimeError("Wazuh necesita 5710 y 5712 nativas con 8 eventos / 120 segundos / misma IP")
+    config = _cus2_read(
+        ["exec", manager, "grep", "-E", "rule_dir|rule_exclude|log_alert_level|jsonout_output",
+         "/var/ossec/etc/ossec.conf"], "Configuracion Wazuh",
+    )
+    if ("<rule_dir>ruleset/rules</rule_dir>" not in config or "0095-sshd_rules.xml" in config
+            or "<jsonout_output>yes</jsonout_output>" not in config):
+        raise RuntimeError("Wazuh: verificar el ruleset SSH y la salida JSON del manager")
+    levels = re.findall(r"<log_alert_level>\s*(\d+)\s*</log_alert_level>", config)
+    if any(int(level) > 5 for level in levels):
+        raise RuntimeError("Wazuh: el umbral de alertas impide conservar las alertas base de nivel 5")
+    print("  Wazuh manager / 5712 ... OK")
+
+    agents = containers(AGENT_PROJECT)
+    if len(agents) != 1:
+        raise RuntimeError("Agente: se requiere un unico contenedor activo del proyecto de laboratorio")
+    agent = agents[0]
+    hostname = _cus2_read(["inspect", "--format", "{{.Config.Hostname}}", agent], "Agente").strip()
+    registrations = _cus2_read(["exec", manager, "/var/ossec/bin/agent_control", "-lc"], "Agentes activos")
+    registrations = re.findall(r"ID:\s*(\d+),\s*Name:\s*([^,]+),", registrations)
+    names = {agent_name} if agent_name else {hostname, f"wazuh-agent-{hostname}"}
+    matches = [identifier for identifier, name in registrations
+               if identifier != "000" and name.strip() in names]
+    if len(matches) != 1:
+        raise RuntimeError(f"Agente: {agent_name or hostname!r} no figura como activo y unico en el manager")
+    mounts = json.loads(_cus2_read(["inspect", "--format", "{{json .Mounts}}", agent], "Mount del agente"))
+    mounted = [mount["Source"] for mount in mounts if mount.get("Type") == "bind"
+               and mount.get("Destination") == "/var/log/soc-lab"]
+    if len(mounted) != 1:
+        raise RuntimeError("Agente: falta el bind mount de /var/log/soc-lab")
+    source = mounted[0]
+    if os.name == "nt":
+        desktop = re.fullmatch(r"/(?:run/desktop/mnt/host|host_mnt)/([a-zA-Z])/(.+)", source)
+        if desktop:
+            source = f"{desktop[1]}:/{desktop[2]}"
+    log_dir = Path(source)
+    if not (log_dir / "synthetic.log").is_file():
+        raise RuntimeError("Agente: synthetic.log no esta disponible en el mount del host")
+    _cus2_read(["exec", agent, "grep", "-F", "/var/log/soc-lab/synthetic.log",
+                "/var/ossec/etc/ossec.conf"], "Configuracion del agente")
+    print("  Agente activo .......... OK")
+
+    for name, label, healthy in ((BRIDGE_CONTAINER, "Ingest bridge", {"running", "healthy"}),
+                                 (KAFKA_CONTAINER, "Kafka", {"healthy"}),
+                                 (NORMALIZER_CONTAINER, "Normalizer", {"running", "healthy"}),
+                                 (POSTGRES_CONTAINER, "PostgreSQL", {"healthy"})):
+        state = _cus2_read(["inspect", "--format",
+                            "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
+                            name], label).strip()
+        if state not in healthy:
+            raise RuntimeError(f"{label}: estado {state!r}")
+        print(f"  {label:<24} OK")
+    _cus2_read(["exec", BRIDGE_CONTAINER, "test", "-r", "/wazuh-logs/alerts/alerts.json"],
+               "Lectura de alertas por el bridge")
+    gateway = _cus2_read(["ps", "--filter", "name=^/soclab-notification-gateway$", "--format", "{{.Names}}"],
+                         "Aislamiento CU-07").strip()
+    if gateway:
+        mode = _cus2_read(["exec", gateway, "printenv", "NOTIFICATION_EXECUTION_MODE"],
+                          "Modo CU-07", allowed=(0, 1)).strip()
+        if mode.upper() == "AWS_SES":
+            raise RuntimeError("CU-07 esta activo en modo AWS_SES. Aisle la demo antes de inyectar eventos.")
+    _cus2_postgres("SELECT 1 FROM soc_events LIMIT 0")
+    return manager, matches[0], log_dir, _cus2_kafka_offsets()
+
+
+def _cus2_postgres(sql: str) -> str:
+    return _cus2_read(["exec", POSTGRES_CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-U", POSTGRES_USER,
+                       "-d", POSTGRES_DB, "-X", "-At", "-c", sql], "Consulta PostgreSQL")
+
+
+def _cus2_kafka_alert(alert: dict, start_offsets: dict[int, int]) -> dict | None:
+    end_offsets = _cus2_kafka_offsets()
+    if end_offsets.keys() != start_offsets.keys():
+        raise RuntimeError("Kafka: las particiones cambiaron durante la demostracion")
+    for partition, start in start_offsets.items():
+        count = end_offsets[partition] - start
+        if not 0 <= count <= 5000:
+            raise RuntimeError("Kafka: el trafico o la retencion excedieron el rango de auditoria")
+        if not count:
+            continue
+        output = _cus2_read(
+            ["exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server",
+             "localhost:9092", "--topic", RAW_TOPIC, "--partition", str(partition), "--offset", str(start),
+             "--consumer-property", "enable.auto.commit=false", "--max-messages", str(count),
+             "--timeout-ms", "2500"], "Lectura Kafka",
+        )
+        for event in cus2.json_objects(output):
+            if (str(event.get("event_id")) == str(alert["id"]) and event.get("raw") == alert
+                    and cus2.rule_id(event) == cus2.CORRELATED_RULE):
+                return event
+    return None
+
+
+def cus2_demo(args: argparse.Namespace) -> int:
+    run_id = uuid.uuid4().hex[:12]
+    run_tag = f"cus2-{run_id}"
+    print("=" * 72)
+    print("CUS-2 - CORRELACIONAR EVENTOS Y GENERAR ALERTAS")
+    print("=" * 72)
+    print(f"run_tag: {run_tag} | CU-02 / RF-03 | LAB_ENGINEERING | TEST-NET")
+    stage = "Preflight"
+    print(f"\n[1/5] {stage}")
+    try:
+        manager, agent_id, log_dir, offsets = _cus2_preflight(args.agent_name)
+        started_at = dt.datetime.now(dt.timezone.utc)
+        positive_ip, source_a, source_b = cus2.sources(run_id)
+        markers = [f"{run_tag}-pos-e{i:02d}" for i in range(1, 9)]
+        positive = dict.fromkeys(markers, positive_ip)
+        negative = {f"{run_tag}-neg-{group}-e{i:02d}": ip
+                    for group, ip in (("a", source_a), ("b", source_b)) for i in range(1, 5)}
+        collected: dict[str, dict] = {}
+
+        def read_alerts(expected: dict[str, str], *, history: bool = False) -> list[dict]:
+            output = _cus2_read(["exec", manager, "grep", "-F", run_tag,
+                                 "/var/ossec/logs/alerts/alerts.json"], "Lectura de alerts.json",
+                                allowed=(0, 1))
+            for alert in cus2.json_objects(output):
+                if alert.get("id"):
+                    collected[str(alert["id"])] = alert
+            return cus2.scoped_alerts(collected.values(), expected, agent_id, started_at, history=history)
+
+        def inject(events: dict[str, str]) -> None:
+            for marker, address in events.items():
+                append_synthetic_event(username=marker, srcip=address, log_dir=log_dir)
+                time.sleep(0.60)
+
+        stage = "Correlacion positiva"
+        print(f"\n[2/5] {stage}")
+        inject(positive)
+        alert = cus2.wait_for(lambda: cus2.positive_alert(read_alerts(positive), markers), args.timeout)
+        print(f"  source ................. {positive_ip}")
+        print("  injected events ........ 8")
+        print("  base antecedents ....... 7")
+        print("  correlated rule ........ 5712 | level 10 | frequency 8")
+        print("  RESULT ................. PASS")
+
+        print("\n[3/5] Causalidad")
+        print("  e01-e07 -> previous_output (7/7)")
+        print(f"  e08     -> full_log / trigger ({markers[-1]})")
+        print("  RESULT ................. PASS")
+
+        stage = "Control negativo por fuente"
+        print(f"\n[4/5] {stage}")
+        inject(negative)
+
+        def check_negative() -> bool:
+            rows = read_alerts(negative, history=True)
+            if any(cus2.rule_id(row) == cus2.CORRELATED_RULE for row in rows):
+                raise RuntimeError("se encontro una alerta 5712 atribuible al control negativo")
+            return cus2.negative_passes(rows, negative)
+
+        cus2.wait_for(check_negative, args.timeout)
+        print(f"  {source_a} ............. 4/4")
+        print(f"  {source_b} ............. 4/4")
+        print(f"  Observando {cus2.TIMEFRAME} s tras confirmar las alertas base...")
+        negative_until = time.monotonic() + cus2.TIMEFRAME
+        while True:
+            check_negative()
+            remaining = negative_until - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(3.0, remaining))
+        print("  correlated 5712 ......... 0")
+        print("  RESULT ................. PASS")
+
+        stage = "Trazabilidad extremo a extremo"
+        print(f"\n[5/5] {stage}")
+        event = cus2.wait_for(lambda: _cus2_kafka_alert(alert, offsets), args.timeout)
+        trace_id = str(uuid.UUID(event["trace_id"]))
+
+        def persisted() -> bool:
+            sql = f"""SELECT json_build_object('id', wazuh_event_id, 'rule', rule_id, 'level', rule_level,
+                      'agent', agent_id, 'envelope', raw_event)
+                      FROM soc_events WHERE trace_id='{trace_id}'::uuid"""
+            return any(
+                row["id"] == str(alert["id"]) and str(row["rule"]) == cus2.CORRELATED_RULE
+                and row["level"] == 10 and row["agent"] == agent_id and row["envelope"] == event
+                for row in cus2.json_objects(_cus2_postgres(sql))
+            )
+
+        cus2.wait_for(persisted, args.timeout)
+        print(f"  Wazuh event_id .......... {alert['id']}")
+        print(f"  trace_id ................ {trace_id}")
+        print(f"  agent ................... {agent_id} / {alert['agent'].get('name')}")
+        print(f"  rule / level / srcip .... 5712 / 10 / {positive_ip}")
+        print("  Kafka ................... OK")
+        print("  PostgreSQL .............. OK")
+        print("\n[OK] CUS-2 END-TO-END VERIFIED")
+        return 0
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"[FAIL] {stage}: {exc}")
+        return 2
 
 
 def test_tv2_demo(_: argparse.Namespace) -> int:
@@ -2811,6 +3051,12 @@ def build_parser() -> argparse.ArgumentParser:
     cdemo.add_argument("--interval", type=float, default=0.60)
     cdemo.add_argument("--timeout", type=int, default=90)
     cdemo.set_defaults(func=cus1_demo)
+
+    c2demo = sub.add_parser("cus2-demo", help="Verify native Wazuh SSH correlation (laboratory)")
+    c2demo.add_argument("--agent-name", help="Registered agent name when it differs from its container hostname")
+    c2demo.add_argument("--timeout", type=int, default=90, choices=range(1, 301), metavar="1..300",
+                        help="Seconds to wait for evidence per stage, before the fixed negative observation window")
+    c2demo.set_defaults(func=cus2_demo)
 
     tshow = sub.add_parser("trace-show", help="Show Wazuh -> IoC -> PostgreSQL traceability for one trace_id")
     tshow.add_argument("trace_id")

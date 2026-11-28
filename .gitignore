@@ -48,3 +48,8 @@ infra/platform/pin.env
 /evidence/experiments/delivery-experiment-*.txt
 /evidence/experiments/notifications-*.txt
 /evidence/experiments/ses-events-*.txt
+
+# Release 0.11.0 — raw CUS-2 laboratory captures
+/evidence/cus2/cus2-live-*.txt
+/evidence/cus2-logtest-positive.txt
+/evidence/cus2-logtest-negative-source.txt

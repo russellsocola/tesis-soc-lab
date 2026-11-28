@@ -1,3 +1,12 @@
+## 0.11.0 — 2026-11-28
+
+- Añade la demo live CUS-2 con la correlación nativa de Wazuh 5710 → 5712.
+- Verifica el positivo de ocho eventos desde la misma IP y el control negativo de cuatro eventos por cada una de dos IP, sin correlación.
+- Verifica la causalidad de los siete antecedentes en previous_output y el disparador en full_log.
+- Comprueba la trazabilidad de la alerta de Wazuh a Kafka y PostgreSQL.
+- Añade 12 pruebas de CUS-2. Suite offline completa con 91/91 pruebas aprobadas.
+- Conserva el ruleset de Wazuh sin introducir reglas custom.
+
 ## 0.10.2 — 2026-11-28
 
 - Incorpora CU-07 Notification Gateway y el puente automático de alertas priorizadas de 0.10.1.
