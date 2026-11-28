@@ -1,4 +1,35 @@
-# tesis-soc-lab — MVP 0.9.1.0
+# tesis-soc-lab — MVP 0.10.2
+
+**Notificación automática CU-07, eventos de entrega SES y SLI/SLO provisionales de laboratorio.**
+
+Priority Engine → bridge 0.10.1 → Notification Gateway → Amazon SES → SNS → SQS → SES Event Consumer → PostgreSQL → SLI/SLO.
+
+### Validación de laboratorio del 28 de noviembre de 2026
+
+| Indicador | Resultado |
+| --- | ---: |
+| Aceptaciones del proveedor | 20/20 |
+| Entregas observadas | 20/20 |
+| Acceptance rate | 100 % |
+| Delivery observed rate | 100 % |
+| Dispatch p50 | 422.514 ms |
+| Dispatch p95 | 502.365 ms |
+| Delivery p50 | 1777.169 ms |
+| Delivery p95 | 2483.349 ms |
+| Bounce | 0 % |
+| Complaint | 0 % |
+| SLO provisional global | PASS |
+
+Alcance de la evaluación: LAB_ENGINEERING_PROVISIONAL_NOT_CECOCI_OPERATIONAL_SLO.
+Los modelos Random Forest y Mini-Batch K-Means y la política de prioridad conservan NOT_FOR_RESEARCH_CLAIMS.
+
+**Limitación H5.** La baseline valida el flujo nominal. No garantiza recuperación Kafka exactly-once ni at-least-once. El perfil de referencia de 0.10.2 usa NOTIFICATION_KAFKA_ENABLED=false. El puente 0.10.1 sigue leyendo las alertas priorizadas y enviándolas al gateway por HTTP.
+
+- [Arquitectura 0.10.2](docs/architecture/MVP-0.10.2-ses-delivery-sli-slo.md)
+- [Runbook SES, SNS y SQS](docs/runbooks/AWS-SES-EVENT-SETUP.md)
+- [Validación y evidencia](docs/evidence/MVP-0.10.2-validation.md)
+
+## Antecedentes de MVP 0.9.1
 
 **Instrumentación experimental + curación reproducible de datasets históricos de IoCs.**
 

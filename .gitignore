@@ -38,3 +38,13 @@ infra/shuffle/data/files/*
 infra/platform/pin.env
 /data/research/generated/*.csv
 /docs/experiment/*.xlsx
+
+# Release 0.10.2 — generated configuration, backups and raw lab evidence
+*.bak
+/.pytest_cache/
+/ses-event-destination.json
+/sqs-attributes.json
+/evidence/migrations/*.dump
+/evidence/experiments/delivery-experiment-*.txt
+/evidence/experiments/notifications-*.txt
+/evidence/experiments/ses-events-*.txt

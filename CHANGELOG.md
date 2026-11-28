@@ -1,3 +1,16 @@
+## 0.10.2 — 2026-11-28
+
+- Incorpora CU-07 Notification Gateway y el puente automático de alertas priorizadas de 0.10.1.
+- Integra Amazon SES con Configuration Set, publicación a SNS, cola SQS y SES Event Consumer.
+- Registra SEND, DELIVERY, BOUNCE y COMPLAINT como hechos independientes.
+- Incorpora las migraciones PostgreSQL 008, 009 y 010 para solicitudes, intentos, eventos y reconciliación.
+- Reserva la clave de deduplicación antes del despacho con semántica at-most-once.
+- Usa EmailTags para reconciliar eventos cuando se pierde el MessageId de la respuesta síncrona.
+- Registra el mensaje de validación SES/SNS como CONTROL_MESSAGE_IGNORED y lo elimina de SQS sin persistirlo como evento.
+- Evalúa SLI/SLO sobre una cohorte madura con período de gracia y umbrales provisionales de laboratorio.
+- Validación formal con 20/20 aceptaciones y 20/20 entregas observadas. SLO provisional global PASS y 79/79 pruebas aprobadas.
+- Documenta H5 como limitación de recuperación Kafka y fija NOTIFICATION_KAFKA_ENABLED=false como perfil de referencia.
+
 # MVP 0.9.1-hotfix1
 
 - Hardened TV2 CUS-1 acceptance demo against burst timing ambiguity.

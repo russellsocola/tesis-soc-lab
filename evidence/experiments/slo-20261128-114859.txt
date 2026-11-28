@@ -1,0 +1,79 @@
+$ docker exec -i soclab-postgres sh -lc psql --csv -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+{
+  "metrics": {
+    "window_minutes": 10,
+    "as_of": "2026-11-28 16:54:33.158145+00",
+    "observation_grace_seconds": 120,
+    "attempted": 20,
+    "provider_accepted": 20,
+    "failed_controlled": 0,
+    "dispatch_unresolved_count": 0,
+    "pending_count": 0,
+    "eligible_count": 20,
+    "observed_count": 20,
+    "delivered": 20,
+    "bounced": 0,
+    "complained": 0,
+    "delayed": 0,
+    "acceptance_rate_pct": 100.0,
+    "delivery_observed_rate_pct": 100.0,
+    "bounce_observed_rate_pct": 0.0,
+    "complaint_observed_rate_pct": 0.0,
+    "dispatch_sample_count": 20,
+    "delivery_sample_count": 20,
+    "dispatch_p50_ms": 422.51366200025586,
+    "dispatch_p95_ms": 502.36534084974664,
+    "delivery_p50_ms": 1777.1685,
+    "delivery_p95_ms": 2483.3493500000004
+  },
+  "evaluation": {
+    "slo_version": "notify-slo-0.1.0-lab",
+    "scope": "LAB_ENGINEERING_PROVISIONAL_NOT_CECOCI_OPERATIONAL_SLO",
+    "minimum_sample_size": 5,
+    "overall": "PASS",
+    "checks": {
+      "provider_acceptance": {
+        "actual": 100.0,
+        "operator": ">=",
+        "threshold": 95.0,
+        "sample_count": 20,
+        "state": "PASS"
+      },
+      "delivery_observed": {
+        "actual": 100.0,
+        "operator": ">=",
+        "threshold": 95.0,
+        "sample_count": 20,
+        "state": "PASS"
+      },
+      "dispatch_p95": {
+        "actual": 502.36534084974664,
+        "operator": "<=",
+        "threshold": 1000.0,
+        "sample_count": 20,
+        "state": "PASS"
+      },
+      "delivery_p95": {
+        "actual": 2483.3493500000004,
+        "operator": "<=",
+        "threshold": 30000.0,
+        "sample_count": 20,
+        "state": "PASS"
+      },
+      "bounce_rate": {
+        "actual": 0.0,
+        "operator": "<=",
+        "threshold": 5.0,
+        "sample_count": 20,
+        "state": "PASS"
+      },
+      "complaint_rate": {
+        "actual": 0.0,
+        "operator": "<=",
+        "threshold": 0.0,
+        "sample_count": 20,
+        "state": "PASS"
+      }
+    }
+  }
+}

@@ -1,0 +1,69 @@
+services:
+  notification-gateway:
+    build:
+      context: ../../services/notification_gateway
+    container_name: soclab-notification-gateway
+    restart: unless-stopped
+    profiles: ["notification"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      NOTIFICATION_REQUEST_TOPIC: soc.notifications.requested
+      NOTIFICATION_RESULT_TOPIC: soc.notifications.results
+      NOTIFICATION_KAFKA_ENABLED: ${NOTIFICATION_KAFKA_ENABLED:-false}
+
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-soclab}
+      POSTGRES_USER: ${POSTGRES_USER:-soclab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-soclab_dev_only}
+
+      NOTIFICATION_EXECUTION_MODE: ${NOTIFICATION_EXECUTION_MODE:-LAB_SIMULATOR}
+      NOTIFICATION_POLICY_VERSION: ${NOTIFICATION_POLICY_VERSION:-notify-0.1.0-lab}
+      NOTIFICATION_MIN_PRIORITY: ${NOTIFICATION_MIN_PRIORITY:-HIGH}
+
+      AWS_PROFILE: ${AWS_PROFILE:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+      AWS_SHARED_CREDENTIALS_FILE: /root/.aws/credentials
+      AWS_CONFIG_FILE: /root/.aws/config
+
+      SES_FROM_EMAIL: ${SES_FROM_EMAIL:-}
+      SES_DEFAULT_RECIPIENT: ${SES_DEFAULT_RECIPIENT:-success@simulator.amazonses.com}
+      SES_CONFIGURATION_SET: ${SES_CONFIGURATION_SET:-}
+    ports:
+      - "127.0.0.1:${NOTIFICATION_GATEWAY_PORT:-8092}:8092"
+    volumes:
+      - "${HOST_AWS_DIR:-./aws-empty}:/root/.aws:ro"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  ses-event-consumer:
+    build:
+      context: ../../services/ses_event_consumer
+    container_name: soclab-ses-event-consumer
+    restart: unless-stopped
+    profiles: ["notification-events"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-soclab}
+      POSTGRES_USER: ${POSTGRES_USER:-soclab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-soclab_dev_only}
+
+      AWS_PROFILE: ${AWS_PROFILE:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+      AWS_SHARED_CREDENTIALS_FILE: /root/.aws/credentials
+      AWS_CONFIG_FILE: /root/.aws/config
+
+      SES_EVENT_QUEUE_URL: ${SES_EVENT_QUEUE_URL:-}
+      SES_EVENT_WAIT_SECONDS: ${SES_EVENT_WAIT_SECONDS:-20}
+      SES_EVENT_VISIBILITY_TIMEOUT: ${SES_EVENT_VISIBILITY_TIMEOUT:-60}
+    volumes:
+      - "${HOST_AWS_DIR:-./aws-empty}:/root/.aws:ro"
+    depends_on:
+      postgres:
+        condition: service_healthy
