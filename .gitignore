@@ -56,3 +56,7 @@ infra/platform/pin.env
 
 # Release 0.12.0 — raw CUS-3 laboratory captures
 /evidence/cus3/cus3-live-*.txt
+
+# Release 0.13.0 — raw CUS-4 laboratory captures
+/evidence/cus4/cus4-live-*.txt*
+*/evidence/cus4/cus4-live-final-*.txt

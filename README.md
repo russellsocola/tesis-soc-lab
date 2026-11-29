@@ -1,4 +1,17 @@
-# tesis-soc-lab — MVP 0.12.0
+# tesis-soc-lab — MVP 0.13.0
+
+## CUS-4 — Revisión humana de alertas priorizadas
+
+La demo `python soclab.py cus4-demo` exige prioridad mínima `HIGH`. Acepta `HIGH` y `CRITICAL`, conserva el nivel emitido y rechaza `MEDIUM` y `LOW`.
+
+- El analista registra la decisión manualmente en Analyst Console, con alias autodeclarado y nota. `cus4-demo` no hace POST de decisiones.
+- `VALIDATE` lleva el caso de `NEW` a `VALIDATED`. El descarte por falso positivo se registra como `MARK_FALSE_POSITIVE` y lleva el caso a `FALSE_POSITIVE`.
+- La demo identifica la alerta por `trace_id + ioc_id + priority_result_id`, coteja la decisión mediante GET y PostgreSQL y compara la evidencia Wazuh, RF, MBK y Priority antes y después de la revisión.
+- La corrida validada registró cero solicitudes, ejecuciones y controles SOAR.
+
+Alcance `LAB_ENGINEERING` y `LAB_ONLY_NO_AUTH`. La revisión carece de autenticación institucional, identidad fuerte del analista, asignación real a N2 y un snapshot inmutable persistido de la vista revisada. La demo no mide el desempeño humano ni sustenta una reducción de MTTR.
+
+[Runbook CUS-4](docs/demo/TV2-CUS4-LIVE-DEMO.md) · [Ficha de evidencia CUS-4](docs/evidence/TV2/TV2-CUS4-evidence.md)
 
 ## CUS-3 — Clasificar IoC y generar señal analítica
 

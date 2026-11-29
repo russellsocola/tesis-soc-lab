@@ -58,7 +58,7 @@ async function loadQueue(){
     <td><span class="badge ${x.priority_level}">${x.priority_level}</span></td>
     <td><b>${fmt(x.priority_score)}</b></td><td class="ioc-value">${esc(x.normalized_value)}</td>
     <td title="${esc(x.rule_description)}">${esc(x.wazuh_rule_level)} · ${esc((x.rule_description||'').slice(0,28))}</td>
-    <td>${fmt(Number(x.rf_probability)*100,1)}%</td><td>${fmt(Number(x.mbk_anomaly_signal)*100,1)}%</td>
+    <td>${fmt(Number(x.rf_probability)*100,1)}%</td><td>${fmt(x.mbk_anomaly_signal,4)}</td>
     <td><span class="badge status">${esc(x.workflow_status)}</span>${x.response_status?`<small style="display:block;margin-top:4px;color:var(--muted)">${esc(x.response_status)}</small>`:''}</td><td>${when(x.prioritized_at)}</td></tr>`).join('');
   body.querySelectorAll('tr[data-id]').forEach(tr=>tr.addEventListener('click',()=>openDetail(tr.dataset.id)));
 }
@@ -100,14 +100,25 @@ function soarSection(requests, executions, controls){
 async function openDetail(id){
   selectedId=id; await loadQueue();
   const d=await api('/api/alerts/'+id); const a=d.alert; const p=a.result_payload||{};
-  const pr=p.priority||{}; const comp=pr.component_points||a.component_scores||{};
+  const pr=p.priority||{}; const signals=p.inputs||{};
+  const wazuh=signals.wazuh||{}; const rf=signals.random_forest||{}; const mbk=signals.mini_batch_kmeans||{};
+  const comp=pr.component_points||a.component_scores||{};
   const actions=d.actions||[]; const responses=d.response_requests||[]; const executions=d.response_executions||[]; const controls=d.temporary_controls||[];
   $('detailPanel').innerHTML=`<div class="detail-content">
-    <div class="detail-top"><div><span class="badge ${a.priority_level}">${a.priority_level}</span><div class="ioc-value">${esc(a.normalized_value)}</div><small>${esc(a.ioc_type)} · ${esc(a.trace_id)}</small></div><div class="score">${fmt(a.priority_score)}</div></div>
+    <div class="detail-top"><div><span class="badge ${esc(a.priority_level)}">${esc(a.priority_level)}</span><div class="ioc-value">${esc(a.normalized_value)}</div><small>${esc(a.ioc_type)} · ${esc(a.trace_id)}</small></div><div class="score">${fmt(a.priority_score)}</div></div>
+    <section class="section"><h3>Identificadores de revisión</h3>
+      <p>priority_result_id: <code>${esc(a.result_id)}</code></p>
+      <p>trace_id: <code>${esc(a.trace_id)}</code></p>
+      <p>ioc_id: <code>${esc(a.ioc_id)}</code></p>
+    </section>
     <section class="section"><h3>Señales analíticas</h3><div class="signal-grid">
-      <div class="signal"><span>Wazuh level</span><b>${a.wazuh_rule_level}</b></div>
-      <div class="signal"><span>RF malicious</span><b>${fmt(Number(a.rf_probability)*100,2)}%</b></div>
-      <div class="signal"><span>MBK anomaly</span><b>${fmt(Number(a.mbk_anomaly_signal)*100,2)}%</b></div>
+      <div class="signal"><span>Regla Wazuh · nivel</span><b>${esc(wazuh.rule_id??'–')} · ${esc(wazuh.rule_level??a.wazuh_rule_level)}</b></div>
+      <div class="signal"><span>Descripción Wazuh</span><b>${esc(wazuh.rule_description??'–')}</b></div>
+      <div class="signal"><span>Clase RF · probabilidad del modelo</span><b>${esc(rf.predicted_class??'–')} · ${fmt(rf.malicious_probability??a.rf_probability,6)}</b></div>
+      <div class="signal"><span>Modelo RF</span><b>${esc(rf.model_version??'–')}</b></div>
+      <div class="signal"><span>Cluster MBK · distancia al centroide</span><b>${esc(mbk.cluster_id??'–')} · ${fmt(mbk.distance_to_centroid,8)}</b></div>
+      <div class="signal"><span>Señal de anomalía de ingeniería</span><b>${fmt(mbk.anomaly_signal??a.mbk_anomaly_signal,8)}</b></div>
+      <div class="signal"><span>Modelo MBK</span><b>${esc(mbk.model_version??'–')}</b></div>
       <div class="signal"><span>IoC status</span><b>${esc(a.ioc_status)}</b></div>
     </div></section>
     <section class="section"><h3>Explicación del score</h3><div class="components">

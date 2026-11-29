@@ -39,6 +39,7 @@ from pathlib import Path
 
 from tools import cus2_demo as cus2
 from tools import cus3_demo as cus3
+from tools import cus4_demo as cus4
 from tools.tv2_demo import demo_source_ips, source_network_label
 
 if os.name == "nt":
@@ -2299,6 +2300,172 @@ def preflight_console_pipeline() -> list[str]:
     return problems
 
 
+def _cus4_isolation() -> None:
+    # Check the service labels as well as the canonical names, outside any single Compose project.
+    for service, container in (("notification-gateway", "soclab-notification-gateway"),
+                               ("soar-gateway", SOAR_GATEWAY_CONTAINER)):
+        for selector in (f"label=com.docker.compose.service={service}", f"name=^/{container}$"):
+            if _cus2_read(["ps", "--filter", selector, "--format", "{{.Names}}"], "Aislamiento CUS-4").strip():
+                raise RuntimeError(f"Aislamiento no demostrado: {service} activo. No se inyectaron eventos.")
+
+
+def _cus4_preflight(agent_name: str | None) -> tuple[str, Path]:
+    _cus4_isolation()
+    agent_id, log_dir = _cus3_preflight(agent_name)
+    state = _cus2_read(["inspect", "--format", "{{.State.Health.Status}}", ANALYST_CONSOLE_CONTAINER],
+                       "Analyst Console").strip()
+    health = console_request_json("/api/health", method="GET", timeout=4)
+    cus4.require(state == "healthy" and health.get("status") == "ok"
+                 and health.get("security_mode") == cus4.SECURITY, "Analyst Console no disponible en modo de laboratorio")
+    with urllib.request.urlopen(f"{console_base_url()}/static/app.js", timeout=4) as response:
+        served = response.read(512000).decode("utf-8")
+    expected = (ROOT / "services/analyst_console/static/app.js").read_text(encoding="utf-8")
+    cus4.require(served.splitlines() == expected.splitlines(),
+                 "Analyst Console sirve una UI distinta. Actualice solo la consola antes de iniciar CUS-4.")
+    print("  Analyst Console / evidencia ... OK")
+    for table in ("priority_results", "alert_cases", "analyst_actions", "response_requests",
+                  "response_executions", "temporary_controls"):
+        _cus2_postgres(f"SELECT 1 FROM {table} LIMIT 0")
+    return agent_id, log_dir
+
+
+def _cus4_target(marker: str, ip: str, agent_id: str, started: dt.datetime) -> dict | None:
+    # The marker, IP and agent are generated or validated by the laboratory preflight.
+    if not re.fullmatch(r"cus4-[a-f0-9]+", marker) or not agent_id.isdecimal():
+        raise ValueError("Marcador o agente invalido")
+    sql = f"""
+        SELECT json_build_object('result_id', p.result_id, 'trace_id', p.trace_id,
+                                 'ioc_id', p.ioc_id)
+        FROM priority_results p
+        JOIN soc_events e ON e.trace_id=p.trace_id
+        JOIN ioc_observations o ON o.event_pk=e.event_pk AND o.ioc_id=p.ioc_id
+        JOIN iocs i ON i.ioc_id=p.ioc_id
+        WHERE split_part(split_part(e.full_log, 'invalid user ', 2), ' ', 1)='{marker}'
+          AND i.normalized_value='{ip}' AND e.agent_id='{agent_id}'
+          AND e.observed_at >= '{started.isoformat()}'::timestamptz
+    """
+    return _cus3_one(cus2.json_objects(_cus2_postgres(sql)), "Alerta priorizada CUS-4")
+
+
+def _cus4_sql_detail(result_id: str) -> dict:
+    identifier = str(uuid.UUID(result_id))
+    sql = f"""
+        SELECT json_build_object(
+            'alert', to_jsonb(p) || jsonb_build_object(
+                'normalized_value', i.normalized_value, 'case_id', c.case_id,
+                'workflow_status', COALESCE(c.current_status, 'NEW'), 'closed_at', c.closed_at),
+            'actions', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM analyst_actions a
+                WHERE a.priority_result_id=p.result_id), '[]'::jsonb),
+            'response_requests', COALESCE((SELECT jsonb_agg(jsonb_build_object('request_id', r.request_id))
+                FROM response_requests r WHERE r.priority_result_id=p.result_id), '[]'::jsonb),
+            'response_executions', COALESCE((SELECT jsonb_agg(jsonb_build_object('execution_id', x.execution_id))
+                FROM response_executions x JOIN response_requests r ON r.request_id=x.request_id
+                WHERE r.priority_result_id=p.result_id), '[]'::jsonb),
+            'temporary_controls', COALESCE((SELECT jsonb_agg(jsonb_build_object('control_id', t.control_id))
+                FROM temporary_controls t JOIN response_requests r ON r.request_id=t.request_id
+                WHERE r.priority_result_id=p.result_id), '[]'::jsonb))
+        FROM priority_results p JOIN iocs i ON i.ioc_id=p.ioc_id
+        LEFT JOIN alert_cases c ON c.priority_result_id=p.result_id
+        WHERE p.result_id='{identifier}'::uuid
+    """
+    result = _cus3_one(cus2.json_objects(_cus2_postgres(sql)), "Detalle SQL CUS-4")
+    if not result:
+        raise ValueError("PostgreSQL: alerta ausente")
+    return result
+
+
+def cus4_demo(args: argparse.Namespace) -> int:
+    run_id = uuid.uuid4().hex[:12]
+    run_tag = f"cus4-{run_id}"
+    ip = cus2.sources(run_id)[0]
+    print("=" * 72)
+    print("CUS-4 - PRIORIZAR Y REVISAR ALERTAS")
+    print("=" * 72)
+    print(f"{run_tag} | TEST-NET | {cus4.SCOPE} | {cus4.SECURITY}")
+    stage = "Preflight"
+    try:
+        agent_id, log_dir = _cus4_preflight(args.agent_name)
+        confirmation = input("Confirme que no hay rutas externas ni ejecutores fuera de Docker. Escriba AISLADO: ")
+        cus4.require(confirmation.strip() == "AISLADO", "Aislamiento no confirmado. No se inyectaron eventos.")
+        _cus4_isolation()
+        stage = "[1/5] Alerta priorizada"
+        started = dt.datetime.now(dt.timezone.utc)
+        # The native Wazuh 5712 burst keeps the last marker exclusive to the reviewed target.
+        for number in range(1, 9):
+            marker = f"{run_tag}-e{number:02d}" if number < 8 else run_tag
+            append_synthetic_event(username=marker, srcip=ip, log_dir=log_dir)
+            if number < 8:
+                time.sleep(0.60)
+        target = cus2.wait_for(lambda: _cus4_target(run_tag, ip, agent_id, started), args.alert_timeout)
+        result_id = cus4.ids(target)[0]
+        url = f"/api/alerts/{result_id}"
+
+        def detail():
+            return console_request_json(url, method="GET", timeout=5)
+
+        before = cus4.baseline(detail(), _cus4_sql_detail(result_id), target)
+        initial = before["evidence"]
+        priority = initial["priority"]
+        print(stage)
+        print(f"  priority ............... {priority['level']}")
+        print(f"  score .................. {priority['score']}")
+        print("  RESULT ................. PASS")
+        print("[2/5] Evidencia para analista")
+        print(json.dumps({"evidence": initial, "case_id": before["case_id"], "state": "NEW",
+                          "initial_action_ids": sorted(before["action_ids"]),
+                          "initial_soar_ids": {key: sorted(value) for key, value in before["effects"].items()}},
+                         ensure_ascii=True, indent=2))
+        print("  RESULT: PASS")
+
+        stage = "[3/5] Revision humana"
+        print(stage)
+        review_started = cus4.time_of(_cus2_postgres("SELECT clock_timestamp()::text").strip())
+        print("ALERTA LISTA PARA REVISION HUMANA")
+        print(f"priority_result_id: {result_id} | trace_id: {initial['trace_id']} | ioc_id: {initial['ioc_id']}")
+        print(f"Abra Analyst Console: {console_base_url()} | busque el IoC {initial['normalized_value']}")
+        print("Compruebe los IDs; ingrese alias AUTODECLARADO y un motivo explicito.")
+        if args.false_positive:
+            print("Si considera la alerta un falso positivo, pulse manualmente Falso positivo.")
+        else:
+            print("Pulse manualmente Validar o Escalar segun su revision.")
+        print("No use Solicitar respuesta. El comando solo espera y consulta.")
+
+        def observe():
+            current = detail()
+            action = cus4.fresh_action(before, current, review_started, false_positive=args.false_positive)
+            return (current, action) if action is not None else None
+
+        current, action = cus2.wait_for(observe, args.timeout)
+        print(f"  action: {action['action_type']} | analyst_alias AUTODECLARADO: "
+              f"{json.dumps(action['analyst_alias'], ensure_ascii=True)}")
+        print(f"  nota: {json.dumps(action['note'], ensure_ascii=True)} | timestamp: {action['action_at']}")
+        check = input("Si hizo la revision y el clic manual en la consola, escriba MANUAL: ")
+        cus4.require(check.strip() == "MANUAL", "No se confirmo la revision humana")
+        print("  RESULT: PASS")
+
+        stage = "[4/5] Persistencia HITL"
+        latest = detail()
+        latest_action = cus4.fresh_action(before, latest, review_started, false_positive=args.false_positive)
+        cus4.require(latest_action == action and latest["alert"]["case_id"] == current["alert"]["case_id"],
+                     "El registro de revision cambio antes del cotejo")
+        cus4.compare_sql(before, latest, _cus4_sql_detail(result_id), action, review_started,
+                         false_positive=args.false_positive)
+        print(f"{stage}: action_id={action['action_id']} case_id={latest['alert']['case_id']}")
+        print(f"  API + PostgreSQL: PASS | {action['status_before']} -> {action['status_after']}")
+        if args.false_positive:
+            print(f"  closed_at: {latest['alert']['closed_at']}")
+
+        stage = "[5/5] Trazabilidad y aislamiento"
+        _cus4_isolation()
+        print(f"{stage}: mismos IDs de prioridad, RF y MBK | evidencia sin cambios")
+        print("  SOAR requests=0 executions=0 controls=0 | RESULT: PASS")
+        print(f"[OK] CUS-4 HUMAN REVIEW VERIFIED | {cus4.SCOPE} | {cus4.SECURITY}")
+        return 0
+    except (EOFError, OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        print(f"[FAIL] {stage}: {exc}")
+        return 2
+
+
 def console_test(_: argparse.Namespace) -> int:
     problems = preflight_console_pipeline()
     if problems:
@@ -3247,6 +3414,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Seconds to wait for evidence per stage")
     c3demo.add_argument("--show-features", action="store_true", help="Show all 28 feature pairs")
     c3demo.set_defaults(func=cus3_demo)
+
+    c4demo = sub.add_parser("cus4-demo", help="Observe manual analyst review of a new alert with minimum priority HIGH")
+    c4demo.add_argument("--agent-name", help="Registered Wazuh agent name")
+    c4demo.add_argument("--alert-timeout", type=int, default=90, choices=range(1, 301), metavar="1..300")
+    c4demo.add_argument("--timeout", type=int, default=300, choices=range(1, 1801), metavar="1..1800",
+                        help="Seconds to wait for the analyst decision")
+    c4demo.add_argument("--false-positive", action="store_true", help="Optional manual false-positive scenario")
+    c4demo.set_defaults(func=cus4_demo)
 
     tshow = sub.add_parser("trace-show", help="Show Wazuh -> IoC -> PostgreSQL traceability for one trace_id")
     tshow.add_argument("trace_id")

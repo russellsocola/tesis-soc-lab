@@ -1,3 +1,14 @@
+## 0.13.0 — 2026-11-28
+
+- Añade CUS-4 Human-in-the-Loop y mejora la presentación de Analyst Console con los IDs de revisión y la evidencia Wazuh, RF, MBK y Priority.
+- Exige prioridad mínima `HIGH`. Acepta `HIGH` y `CRITICAL`.
+- Valida la decisión manual `VALIDATE` con alias autodeclarado y nota, y verifica la transición `NEW → VALIDATED`.
+- Coteja la decisión mediante GET y PostgreSQL, exige una acción posterior al inicio de la revisión y compara la evidencia analítica antes y después.
+- Verifica que `VALIDATE` sobre `FALSE_POSITIVE` devuelve HTTP 409.
+- Registra cero solicitudes, ejecuciones y controles SOAR en la corrida validada.
+- Incorpora 19 pruebas de CUS-4. Suite offline completa con 126/126 pruebas aprobadas.
+- Conserva RF, MBK, Priority Engine, CU-07, SOAR Gateway y los schemas sin cambios.
+
 ## 0.12.0 — 2026-11-28
 
 - Añade la demo live de CUS-3, que captura el input normalizado exacto desde Kafka y verifica la misma pareja `trace_id + ioc_id`.
