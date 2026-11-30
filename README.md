@@ -1,4 +1,14 @@
-# tesis-soc-lab — MVP 0.13.0
+# tesis-soc-lab — MVP 0.14.0
+
+## CUS-5 — Orquestación de respuesta con aprobación humana
+
+`REQUEST_RESPONSE` registra la solicitud en `PENDING_APPROVAL`, un estado sin despacho. `APPROVE_RESPONSE` es una decisión humana separada que habilita el reclamo. Solicitante y aprobador usan aliases distintos y autodeclarados en Analyst Console. El alcance es `LAB_ENGINEERING` y `LAB_ONLY_NO_AUTH`.
+
+SOAR Gateway persiste la ejecución antes del HTTP externo, evita el reenvío automático ante un resultado incierto y admite un callback temprano e idempotente. `OUTCOME_UNKNOWN` queda pendiente de reconciliación. En el flujo actual, el token privado se usa para el callback y queda fuera de Kafka, de los payloads de auditoría en PostgreSQL y de la evidencia versionable.
+
+La corrida nominal verificó un workflow real de Shuffle para `TEMP_BLOCK_IP` de laboratorio con destino `TEST-NET`. El alcance es `NO_REAL_FIREWALL_BLOCKING`. Kafka registra la evidencia con entrega *best effort*. La unicidad observada se limita a la ventana de la corrida y el flujo carece de garantía *exactly-once*.
+
+[Runbook CUS-5](docs/demo/TV2-CUS5-LIVE-DEMO.md) · [Ficha de evidencia CUS-5](docs/evidence/TV2/TV2-CUS5-evidence.md)
 
 ## CUS-4 — Revisión humana de alertas priorizadas
 

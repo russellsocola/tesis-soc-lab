@@ -8,7 +8,7 @@
     "schema_version": {"const": "0.8.0"},
     "request_id": {"type": "string", "format": "uuid"},
     "execution_id": {"type": "string", "format": "uuid"},
-    "status": {"enum": ["DISPATCHED", "SUCCEEDED", "FAILED", "EXPIRED"]},
+    "status": {"enum": ["DISPATCHED", "OUTCOME_UNKNOWN", "SUCCEEDED", "FAILED", "EXPIRED"]},
     "executor_mode": {"enum": ["LAB_SIMULATOR", "SHUFFLE_WEBHOOK"]},
     "external_execution_id": {"type": ["string", "null"]},
     "control": {

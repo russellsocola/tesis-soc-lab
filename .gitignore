@@ -60,3 +60,13 @@ infra/platform/pin.env
 # Release 0.13.0 — raw CUS-4 laboratory captures
 /evidence/cus4/cus4-live-*.txt*
 */evidence/cus4/cus4-live-final-*.txt
+
+# Release 0.14.0 — raw SOAR captures, dumps and private Shuffle exports
+/evidence/cus5/cus5-live-*.txt
+*.dump
+*.backup
+/infra/shuffle/private/
+/infra/shuffle/exports/
+/infra/shuffle/workflows/*-private*.json
+/infra/shuffle/workflows/*-payload*.json
+!/infra/shuffle/workflows/TESIS-CUS5-v1.0.0.json

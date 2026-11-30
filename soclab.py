@@ -40,6 +40,7 @@ from pathlib import Path
 from tools import cus2_demo as cus2
 from tools import cus3_demo as cus3
 from tools import cus4_demo as cus4
+from tools import cus5_demo as cus5
 from tools.tv2_demo import demo_source_ips, source_network_label
 
 if os.name == "nt":
@@ -809,6 +810,12 @@ def apply_postgres_migration(path: Path) -> int:
         print(f"[ERROR] Migration file not found: {path}")
         return 1
     sql = path.read_text(encoding="utf-8")
+    if path.name == "011_soar_dispatch_hardening.sql":
+        # 012 owns the newer status constraint. Replaying 011 after 012 would narrow it.
+        sql = (
+            "SELECT to_regclass('response_approvals') IS NULL AS apply_soar_011 \\gset\n"
+            "\\if :apply_soar_011\n" + sql + "\n\\endif\n"
+        )
     cp = subprocess.run(
         [
             "docker", "exec", "-i", POSTGRES_CONTAINER,
@@ -866,6 +873,8 @@ def platform_up(_: argparse.Namespace) -> int:
         ("005_hitl_schema.sql", "Human-in-the-Loop"),
         ("006_soar_schema.sql", "SOAR response"),
         ("007_experiment_schema.sql", "experimental metrics"),
+        ("011_soar_dispatch_hardening.sql", "SOAR dispatch hardening"),
+        ("012_soar_human_approval.sql", "separate human SOAR approval"),
     ]
     for filename, label in migrations:
         if apply_postgres_migration(PLATFORM / "postgres" / filename) != 0:
@@ -2331,7 +2340,7 @@ def _cus4_preflight(agent_name: str | None) -> tuple[str, Path]:
 
 def _cus4_target(marker: str, ip: str, agent_id: str, started: dt.datetime) -> dict | None:
     # The marker, IP and agent are generated or validated by the laboratory preflight.
-    if not re.fullmatch(r"cus4-[a-f0-9]+", marker) or not agent_id.isdecimal():
+    if not re.fullmatch(r"cus[45]-[a-f0-9]+", marker) or not agent_id.isdecimal():
         raise ValueError("Marcador o agente invalido")
     sql = f"""
         SELECT json_build_object('result_id', p.result_id, 'trace_id', p.trace_id,
@@ -2610,6 +2619,327 @@ def soar_peek(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cus5_isolated() -> None:
+    for service in ("notification-gateway", "ses-event-consumer"):
+        for selector in (f"label=com.docker.compose.service={service}", f"name=^/soclab-{service}$"):
+            active = _cus2_read(["ps", "--filter", selector, "--format", "{{.Names}}"], "Aislamiento CU-07")
+            cus5.require(not active.strip(), "CU-07 activo: demo bloqueada")
+
+
+def _cus5_check_backlog() -> None:
+    backlog = json.loads(_cus2_postgres("""
+        SELECT json_build_object(
+            'by_status', COALESCE((
+                SELECT json_object_agg(request_status, total) FROM (
+                    SELECT request_status, count(*) AS total
+                    FROM response_requests GROUP BY request_status
+                ) counts
+            ), '{}'::json),
+            'claimable_existing', (
+                SELECT count(*) FROM response_requests r
+                WHERE r.request_status='APPROVED_PENDING_DISPATCH'
+                  AND EXISTS (
+                      SELECT 1 FROM response_approvals a
+                      WHERE a.request_id=r.request_id AND a.decision='APPROVE_RESPONSE'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM response_executions e WHERE e.request_id=r.request_id
+                  )
+            )
+        )
+    """))
+    by_status = backlog["by_status"]
+    historical = by_status.get("DISPATCHED", 0)
+    claimable = backlog["claimable_existing"]
+    print(f"  claimable_existing = {claimable}")
+    print(f"  historical_dispatched_unresolved = {historical}")
+    if historical:
+        print("  WARNING: despacho historico registrado; desenlace final no confirmado")
+    blocking = {status: by_status[status] for status in (
+        "PENDING_APPROVAL", "APPROVED_PENDING_DISPATCH", "DISPATCHING", "OUTCOME_UNKNOWN",
+    ) if by_status.get(status, 0)}
+    cus5.require(not blocking and claimable == 0,
+                 f"Backlog bloqueante: {blocking} | claimable_existing = {claimable}")
+
+
+def _cus5_preflight(agent_name: str | None):
+    _cus5_isolated()
+    schema = _cus2_postgres("""
+        SELECT CASE WHEN to_regclass('response_approvals') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('response_executions')
+               AND pg_get_constraintdef(oid) LIKE '%OUTCOME_UNKNOWN%')
+          AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('response_requests')
+               AND pg_get_constraintdef(oid) LIKE '%PENDING_APPROVAL%'
+               AND pg_get_constraintdef(oid) LIKE '%REJECTED%')
+        THEN 'ready' ELSE 'missing' END
+    """).strip()
+    cus5.require(schema == "ready", "Migraciones 011/012 requeridas antes de inyectar eventos")
+    _cus5_check_backlog()
+    agent_id, log_dir = _cus3_preflight(agent_name)
+    console = console_request_json("/api/health", method="GET", timeout=4)
+    soar = soar_request_json("/api/health", method="GET", timeout=4)
+    cus5.require(console.get("status") == "ok" and console.get("security_mode") == cus4.SECURITY,
+                 "Analyst Console no disponible en modo laboratorio")
+    cus5.require(soar.get("status") == "ok" and soar.get("execution_mode") == "SHUFFLE_WEBHOOK"
+                 and soar.get("shuffle_webhook_configured") is True, "SOAR Gateway sin Shuffle configurado")
+    for container, service, paths in (
+        (ANALYST_CONSOLE_CONTAINER, "analyst_console", ("app.py", "workflow.py", "static/app.js")),
+        (SOAR_GATEWAY_CONTAINER, "soar_gateway", ("app.py", "soar_policy.py")),
+    ):
+        state = _cus2_read(["inspect", "--format", "{{.State.Health.Status}}", container], "Servicio").strip()
+        cus5.require(state == "healthy", "Analyst Console o SOAR Gateway no saludable")
+        for path in paths:
+            deployed = _cus2_read(["exec", container, "cat", f"/app/{path}"], "Codigo desplegado")
+            local = (ROOT / "services" / service / path).read_text(encoding="utf-8")
+            cus5.require(deployed.splitlines() == local.splitlines(),
+                         "Analyst Console o SOAR Gateway requiere reconstruccion")
+    for container in ("soclab-shuffle-backend", "soclab-shuffle-orborus"):
+        state = _cus2_read(["inspect", "--format", "{{.State.Status}}", container], "Shuffle").strip()
+        cus5.require(state == "running", "Backend o worker manager de Shuffle no esta activo")
+    # Check configured endpoint shape and configured token without outputting either.
+    probe = (
+        "import os,sys; from urllib.parse import urlsplit; "
+        "u=urlsplit(os.environ.get('SHUFFLE_WEBHOOK_URL','')); "
+        "t=os.environ.get('SOAR_CALLBACK_TOKEN','').strip(); "
+        "sys.exit(not (u.scheme in ('http','https') and u.hostname and u.path.strip('/') "
+        "and len(t)>=32 and t!='soclab-dev-callback-token'))"
+    )
+    response = subprocess.run(["docker", "exec", SOAR_GATEWAY_CONTAINER, "python", "-c", probe],
+                              capture_output=True, timeout=10, cwd=ROOT)
+    cus5.require(response.returncode == 0, "Webhook de laboratorio o token rotado sin verificar")
+    cursors = {topic: _cus2_kafka_offsets(topic) for topic in (cus5.REQUESTED, cus5.RESULTS)}
+    return agent_id, log_dir, cursors
+
+
+def _cus5_private_scan(value) -> None:
+    cus5.clean(value)
+    # Compare with the configured secret inside the gateway. Emit no credential or payload.
+    check = (
+        "import json,os,sys; t=os.environ.get('SOAR_CALLBACK_TOKEN','').strip(); "
+        "v=json.load(sys.stdin); "
+        "sys.exit(not t or t in json.dumps(v, ensure_ascii=False) or t in str(v))"
+    )
+    scan = subprocess.run(["docker", "exec", "-i", SOAR_GATEWAY_CONTAINER, "python", "-c", check],
+                          input=json.dumps(value).encode("ascii"), capture_output=True, timeout=10, cwd=ROOT)
+    cus5.require(scan.returncode == 0, "EVIDENCIA_SENSIBLE o verificador privado no disponible")
+
+
+def _cus5_sql_detail(result_id: str) -> dict:
+    identifier = str(uuid.UUID(result_id))
+    rows = cus2.json_objects(_cus2_postgres(f"""
+        SELECT json_build_object(
+            'alert', to_jsonb(p) || jsonb_build_object('normalized_value', i.normalized_value,
+                'ioc_type', i.ioc_type, 'case_id', c.case_id,
+                'workflow_status', COALESCE(c.current_status,'NEW')),
+            'actions', COALESCE((SELECT jsonb_agg(to_jsonb(a) - ARRAY['case_id','priority_result_id','client_address','user_agent'])
+                FROM analyst_actions a WHERE a.priority_result_id=p.result_id AND a.case_id=c.case_id), '[]'::jsonb),
+            'response_requests', COALESCE((SELECT jsonb_agg(to_jsonb(r) || jsonb_build_object(
+                  'requested_by_alias', a.analyst_alias, 'request_note', a.note, 'requested_at', a.action_at,
+                  'decision_id', d.decision_id, 'decision', d.decision, 'decided_by_alias', d.analyst_alias,
+                  'decision_note', d.note, 'decided_at', d.decided_at))
+                FROM response_requests r JOIN analyst_actions a
+                  ON a.action_id=r.requested_by_action_id AND a.case_id=r.case_id AND a.priority_result_id=r.priority_result_id
+                LEFT JOIN response_approvals d ON d.request_id=r.request_id
+                WHERE r.priority_result_id=p.result_id AND r.case_id=c.case_id), '[]'::jsonb),
+            'response_executions', COALESCE((SELECT jsonb_agg(to_jsonb(e))
+                FROM response_executions e JOIN response_requests r ON r.request_id=e.request_id
+                WHERE r.priority_result_id=p.result_id AND r.case_id=c.case_id), '[]'::jsonb),
+            'temporary_controls', COALESCE((SELECT jsonb_agg(to_jsonb(t))
+                FROM temporary_controls t JOIN response_requests r ON r.request_id=t.request_id
+                WHERE r.priority_result_id=p.result_id AND r.case_id=c.case_id), '[]'::jsonb))
+        FROM priority_results p JOIN iocs i ON i.ioc_id=p.ioc_id
+        LEFT JOIN alert_cases c ON c.priority_result_id=p.result_id
+        WHERE p.result_id='{identifier}'::uuid
+    """))
+    return _cus3_one(rows, "Detalle SQL CUS-5")
+
+
+def _cus5_wait_for_decision(check, request_id: str, timeout: int):
+    next_notice = time.monotonic()
+
+    def observe():
+        nonlocal next_notice
+        now = time.monotonic()
+        if now >= next_notice:
+            print(f"Esperando decisión humana para request_id {request_id}...", flush=True)
+            next_notice = now + 30
+        return check()
+
+    return cus2.wait_for(observe, timeout)
+
+
+def cus5_demo(args: argparse.Namespace) -> int:
+    print("CUS-5 - ORQUESTAR RESPUESTA CON APROBACION HUMANA")
+    print(cus5.LABELS)
+    if not args.live:
+        paths = ("infra/platform/postgres/011_soar_dispatch_hardening.sql",
+                 "infra/platform/postgres/012_soar_human_approval.sql",
+                 "docs/demo/TV2-CUS5-LIVE-DEMO.md")
+        if not all((ROOT / path).is_file() for path in paths):
+            print("[FAIL] Preparacion incompleta")
+            return 2
+        print("[OK] PREPARACION OFFLINE | --live requiere el preflight y confirmacion del operador")
+        return 0
+
+    stage = "Preflight"
+    try:
+        agent_id, log_dir, cursors = _cus5_preflight(args.agent_name)
+        print("Confirme CU-07/bridges aislados, token rotado y workflow local LAB revisado.")
+        cus5.require(input("Escriba LAB AISLADO: ").strip() == "LAB AISLADO",
+                     "Precondiciones no confirmadas. No se inyectaron eventos")
+        _cus5_isolated()
+        suffix = uuid.uuid4().hex[:12]
+        marker = f"cus5-{suffix}"
+        ip = cus2.sources(suffix)[0]
+
+        def clock():
+            return cus5.time_of(_cus2_postgres("SELECT clock_timestamp()::text").strip())
+
+        stage = "[1/7] Alerta revisada"
+        started = clock()
+        print(f"run_tag ................. {marker}")
+        for number in range(1, 9):
+            append_synthetic_event(username=f"{marker}-e{number:02d}" if number < 8 else marker,
+                                   srcip=ip, log_dir=log_dir)
+            if number < 8:
+                time.sleep(0.60)
+        target = cus2.wait_for(lambda: _cus4_target(marker, ip, agent_id, started), args.alert_timeout)
+        result_id, trace_id, ioc_id = cus4.ids(target)
+        case_id = None
+
+        def snapshot():
+            for _ in range(3):
+                before = _cus5_sql_detail(result_id)
+                api = console_request_json(f"/api/alerts/{result_id}", method="GET", timeout=5)
+                sql = _cus5_sql_detail(result_id)
+                # A worker transition can occur between independent reads.
+                if before == sql:
+                    current = cus5.pair(api, sql)
+                    cus5.identity(target, current, case_id)
+                    _cus5_private_scan(current)
+                    return current
+            raise cus5.EvidenceError("EVIDENCIA_PARCIAL: no se obtuvo una vista API/SQL estable")
+
+        initial = snapshot()
+        cus5.fresh_alert(target, initial, started, ip)
+        print(f"priority_result_id ...... {result_id}\ntrace_id ................ {trace_id}\nioc_id .................. {ioc_id}")
+        print(f"  priority ............... {initial['alert']['priority_level']}")
+        print(f"  score .................. {float(initial['alert']['priority_score'])}")
+        review_cut = clock()
+        print(f"Abra Analyst Console ({console_base_url()}) y valide manualmente el IoC {ip}; use alias y nota.")
+        validated = cus2.wait_for(lambda: cus5.validation(snapshot(), review_cut), args.timeout)
+        case_id = str(uuid.UUID(snapshot()["alert"]["case_id"]))
+        print(f"{stage} | case_id {case_id} | action_id {validated['action_id']} | VALIDATED | PASS")
+
+        stage = "[2/7] Solicitud humana"
+        request_cut = clock()
+        print("Solicite respuesta manualmente desde Analyst Console con el mismo alias y una nota.")
+        pending = cus2.wait_for(lambda: cus5.pending(snapshot(), validated, request_cut, ip), args.timeout)
+        request_id = pending["request_id"]
+        print(f"{stage} | {request_id} | TEMP_BLOCK_IP | {ip} | TTL {pending['requested_ttl_seconds']} s | PENDING_APPROVAL | PASS")
+        print(f"  requester .............. {json.dumps(pending['requested_by_alias'])}")
+
+        captured = {topic: [] for topic in cursors}
+
+        def collect():
+            for topic, cursor in cursors.items():
+                for record in _cus3_kafka_since(topic, cursor):
+                    payload = record.payload
+                    if payload.get("request_id") == request_id or payload.get("priority_result_id") == result_id:
+                        _cus5_private_scan(payload)
+                        captured[topic].append(payload)
+
+        def watch_no_dispatch(check):
+            until = time.monotonic() + args.gate_seconds
+            while True:
+                check(snapshot())
+                collect()
+                cus5.require(not any(captured.values()), "Kafka muestra despacho antes de autorizacion o despues de rechazo")
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(1, remaining))
+
+        stage = "[3/7] Gate previo a aprobacion"
+        watch_no_dispatch(lambda detail: cus5.gate(detail, pending))
+        print(f"{stage} | executions=0 dispatch=0 Kafka=0 | PASS")
+
+        stage = "[4/7] Decision humana"
+        decision_cut = clock()
+        if args.reject:
+            print(f"Rechace manualmente la solicitud {request_id} con alias y nota.")
+        else:
+            print(f"SOLICITUD PENDIENTE DE APROBACION: {request_id}")
+            print("Use otro alias autodeclarado, escriba una nota y pulse Aprobar respuesta manualmente.")
+        decided = _cus5_wait_for_decision(
+            lambda: cus5.decision(snapshot(), pending, decision_cut, args.reject),
+            request_id, args.human_timeout_seconds,
+        )
+        print(f"{stage} | {decided['decision']} | {json.dumps(decided['decided_by_alias'])} | nota registrada | {decided['decided_at']} | PASS")
+        print(f"  estado observado ........ {decided['request_status']}")
+        if args.reject:
+            watch_no_dispatch(lambda detail: cus5.require(
+                cus5.decision(detail, pending, decision_cut, True) == decided, "Rechazo cambio"))
+            _cus5_isolated()
+            print("[OK] CUS-5 REJECTION VERIFIED | executions=0 dispatch=0 controls=0 Kafka=0")
+            return 0
+
+        stage = "[5/7] SOAR Gateway / Shuffle"
+
+        last_state = -1
+        observed_states = ("APPROVED_PENDING_DISPATCH", "DISPATCHING", "DISPATCHED", "SUCCEEDED")
+
+        def observe_execution():
+            nonlocal last_state
+            current = snapshot()
+            request = cus5.decision(current, pending, decision_cut)
+            cus5.require(request is not None and request["decision_id"] == decided["decision_id"],
+                         "La decision de aprobacion cambio")
+            collect()
+            run = cus5.execution(current, request)
+            state = observed_states.index(request["request_status"])
+            cus5.require(state >= last_state, "El estado de despacho retrocedio")
+            last_state = state
+            return (request, run) if run else None
+
+        request, run = cus2.wait_for(observe_execution, args.timeout)
+        print(f"{stage} | execution_id {run['execution_id']} | external_id {json.dumps(run['external_execution_id'])}")
+        print(f"  dispatch {request['dispatched_at']} | callback {run['completed_at']} | SUCCEEDED")
+        print("Coteje en Shuffle una sola ejecucion real para estos IDs y el callback exitoso, sin copiar el payload.")
+        cus5.require(input("Si comprobo la ejecucion y los clics manuales, escriba VERIFICADO: ").strip() == "VERIFICADO",
+                     "EVIDENCIA_PARCIAL: falta cotejo humano en Shuffle")
+
+        stage = "[6/7] Kafka + PostgreSQL"
+
+        def both_events():
+            collect()
+            return all(captured.values())
+
+        try:
+            cus2.wait_for(both_events, args.timeout)
+        except TimeoutError as exc:
+            raise cus5.EvidenceError("EVIDENCIA_PARCIAL: falta soc.actions.requested o soc.actions.results") from exc
+        cus5.kafka_events(captured, target, request, run)
+        print(f"{stage} | actions.requested OK | actions.results OK | PostgreSQL OK | PASS")
+
+        stage = "[7/7] Trazabilidad e idempotencia"
+        final = observe_execution()
+        cus5.require(final == (request, run), "El resultado terminal cambio")
+        cus5.kafka_events(captured, target, request, run)
+        _cus5_isolated()
+        print(f"{stage} | IDs SAME | execution count 1 | duplicate dispatch NO en la ventana | PASS")
+        print("[OK] CUS-5 SOAR ORCHESTRATION VERIFIED")
+        return 0
+    except cus5.EvidenceError as exc:
+        print(f"[FAIL] {stage}: {exc}")
+        return 2
+    except (EOFError, OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        # Underlying command, database and transport exceptions can carry private payloads.
+        qualifier = "EVIDENCIA_PARCIAL: timeout" if isinstance(exc, TimeoutError) else type(exc).__name__
+        print(f"[FAIL] {stage}: {qualifier}")
+        return 2
+
+
 def preflight_soar_pipeline() -> list[str]:
     problems = preflight_console_pipeline()
     state = container_state(SOAR_GATEWAY_CONTAINER)
@@ -2655,21 +2985,28 @@ def soar_test(_: argparse.Namespace) -> int:
     payload = {
         "action_type": "REQUEST_RESPONSE",
         "analyst_alias": analyst,
-        "note": "Automated MVP 0.8 smoke test: human-approval contract plus safe temporary response execution only.",
+        "note": "Automated SOAR smoke request; separate manual approval required.",
         "response_action": "TEMP_BLOCK_IP",
         "ttl_seconds": 120,
     }
     try:
-        action = console_request_json(f"/api/alerts/{priority_result_id}/actions", method="POST", payload=payload)
+        endpoint = f"/api/alerts/{priority_result_id}/actions"
+        console_request_json(endpoint, method="POST", payload={
+            "action_type": "VALIDATE", "analyst_alias": analyst, "note": payload["note"],
+        })
+        action = console_request_json(endpoint, method="POST", payload=payload)
     except Exception as exc:
-        print(f"[FAIL] Could not create approved response request through Analyst Console: {exc}")
+        print(f"[FAIL] Could not create pending response request through Analyst Console: {exc}")
         return 2
     request_id = str(action.get("response_request_id") or "")
     if not request_id or action.get("status_after") != "RESPONSE_REQUESTED":
         print("[FAIL] Analyst action did not create a SOAR response request.")
         return 2
 
-    print("\n[OK] Human-in-the-Loop approval created a versioned SOAR response request.")
+    if action.get("request_status") != "PENDING_APPROVAL":
+        print("[FAIL] Requested response did not enter PENDING_APPROVAL.")
+        return 2
+    print("\n[OK] SOAR request is pending. Approve it manually in Analyst Console with a different alias and a note.")
     print(f"priority_result_id: {priority_result_id}")
     print(f"trace_id: {result.get('trace_id')}")
     print(f"ioc: {test_ip}")
@@ -2702,7 +3039,7 @@ def soar_test(_: argparse.Namespace) -> int:
                 break
             if mode == "SHUFFLE_WEBHOOK" and status == "SUCCEEDED":
                 break
-            if status == "FAILED":
+            if status in {"FAILED", "REJECTED", "OUTCOME_UNKNOWN"}:
                 break
         time.sleep(1)
 
@@ -2710,8 +3047,8 @@ def soar_test(_: argparse.Namespace) -> int:
         print("[FAIL] Response request could not be read back from the Analyst Console API.")
         return 2
     status = str(matched_request.get("request_status"))
-    if status == "FAILED":
-        print(f"[FAIL] SOAR response request failed: {matched_request.get('last_error')}")
+    if status in {"FAILED", "REJECTED", "OUTCOME_UNKNOWN"}:
+        print(f"[FAIL] SOAR response request ended in {status}: {matched_request.get('last_error')}")
         return 2
 
     if mode == "LAB_SIMULATOR":
@@ -3422,6 +3759,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Seconds to wait for the analyst decision")
     c4demo.add_argument("--false-positive", action="store_true", help="Optional manual false-positive scenario")
     c4demo.set_defaults(func=cus4_demo)
+
+    c5demo = sub.add_parser("cus5-demo", help="Prepare or observe a manual lab SOAR run")
+    c5demo.add_argument("--live", action="store_true", help="Require live lab preflight before injecting an event")
+    c5demo.add_argument("--reject", action="store_true", help="Observe manual rejection instead of approval")
+    c5demo.add_argument("--agent-name", help="Registered Wazuh agent name")
+    c5demo.add_argument("--alert-timeout", type=int, default=90, choices=range(1, 301), metavar="1..300")
+    c5demo.add_argument("--timeout", type=int, default=300, choices=range(1, 1801), metavar="1..1800",
+                        help="Timeout for other phases, in seconds")
+    c5demo.add_argument("--human-timeout-seconds", type=int, default=600, choices=range(60, 1801),
+                        metavar="60..1800", help="Time to wait for manual approval or rejection (default: 600)")
+    c5demo.add_argument("--gate-seconds", type=int, default=8, choices=range(3, 31), metavar="3..30")
+    c5demo.set_defaults(func=cus5_demo)
 
     tshow = sub.add_parser("trace-show", help="Show Wazuh -> IoC -> PostgreSQL traceability for one trace_id")
     tshow.add_argument("trace_id")

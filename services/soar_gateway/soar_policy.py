@@ -47,12 +47,8 @@ def validate_target(ioc_type: str, value: str) -> str:
     return str(ip)
 
 
-def build_shuffle_payload(request_row: dict, callback_url: str, callback_token: str) -> dict:
-    """Build a stable workflow execution argument for a Shuffle webhook.
-
-    The callback token is included because a Shuffle workflow can use the
-    generic HTTP app to POST completion status back to the local SOAR gateway.
-    """
+def build_audit_payload(request_row: dict) -> dict:
+    """Build the payload shared with Kafka and PostgreSQL."""
     return {
         "schema_version": "0.8.0",
         "soar_policy_version": SOAR_POLICY_VERSION,
@@ -74,6 +70,13 @@ def build_shuffle_payload(request_row: dict, callback_url: str, callback_token: 
             "temporary": True,
             "lab_scope": True,
         },
+    }
+
+
+def build_shuffle_payload(audit: dict, callback_url: str, callback_token: str) -> dict:
+    """Add private callback credentials for the outbound HTTP call only."""
+    return {
+        **audit,
         "callback": {
             "url": callback_url,
             "header": "X-SOC-LAB-Callback-Token",

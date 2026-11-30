@@ -36,15 +36,9 @@
       "additionalProperties": true
     },
     "executor_mode": {"enum": ["LAB_SIMULATOR", "SHUFFLE_WEBHOOK"]},
-    "callback": {
-      "type": "object",
-      "properties": {
-        "url": {"type": "string"},
-        "header": {"const": "X-SOC-LAB-Callback-Token"},
-        "token": {"type": "string"}
-      },
-      "additionalProperties": false
-    }
+    "case_id": {"type": "string", "format": "uuid"},
+    "execution_id": {"type": "string", "format": "uuid"}
   },
+  "not": {"required": ["callback"]},
   "additionalProperties": true
 }

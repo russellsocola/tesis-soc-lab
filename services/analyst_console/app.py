@@ -80,6 +80,12 @@ class AnalystActionRequest(BaseModel):
     ttl_seconds: int | None = Field(default=None, ge=MIN_RESPONSE_TTL_SECONDS, le=MAX_RESPONSE_TTL_SECONDS)
 
 
+class ResponseDecisionRequest(BaseModel):
+    action_type: str = Field(min_length=2, max_length=40)
+    analyst_alias: str = Field(min_length=1, max_length=80)
+    note: str = Field(min_length=1, max_length=1200)
+
+
 @app.get("/")
 def index():
     return FileResponse(STATIC / "index.html")
@@ -262,13 +268,15 @@ def alert_detail(priority_result_id: uuid.UUID):
      ORDER BY action_at DESC
     """
     response_sql = """
-    SELECT request_id, requested_by_action_id, requested_action, target_type, target_value,
-           requested_ttl_seconds, approval_source, approval_workflow_version, soar_policy_version,
-           request_status, executor_mode, external_execution_id, dispatch_attempts, last_error,
-           created_at, dispatched_at, completed_at, expires_at
-      FROM response_requests
-     WHERE priority_result_id=%s
-     ORDER BY created_at DESC
+    SELECT r.*, requester.analyst_alias AS requested_by_alias, requester.note AS request_note,
+           requester.action_at AS requested_at,
+           decision.decision_id, decision.decision, decision.analyst_alias AS decided_by_alias,
+           decision.note AS decision_note, decision.decided_at
+      FROM response_requests r
+      JOIN analyst_actions requester ON requester.action_id=r.requested_by_action_id
+      LEFT JOIN response_approvals decision ON decision.request_id=r.request_id
+     WHERE r.priority_result_id=%s
+     ORDER BY r.created_at DESC
     """
     execution_sql = """
     SELECT e.execution_id,e.request_id,e.executor_mode,e.execution_status,e.external_execution_id,
@@ -367,6 +375,13 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
 
+            if before == "RESPONSE_REQUESTED" or action == ACTION_REQUEST_RESPONSE:
+                cur.execute("""
+                    SELECT 1 FROM response_requests WHERE case_id=%s AND request_status='PENDING_APPROVAL'
+                """, (case_id,))
+                if cur.fetchone():
+                    raise HTTPException(409, "Resolve the pending response request first")
+
             client_address = request.client.host if request.client else None
             user_agent = request.headers.get("user-agent", "")[:500] or None
             metadata = {
@@ -395,8 +410,8 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
                     INSERT INTO response_requests(
                         request_id,priority_result_id,case_id,requested_by_action_id,
                         requested_action,target_type,target_value,requested_ttl_seconds,
-                        approval_source,approval_workflow_version,soar_policy_version
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'HUMAN_IN_THE_LOOP',%s,%s)
+                        approval_source,approval_workflow_version,soar_policy_version,request_status
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'HUMAN_IN_THE_LOOP',%s,%s,'PENDING_APPROVAL')
                     """,
                     (
                         response_request_id, priority_result_id, case_id, action_id,
@@ -433,6 +448,67 @@ def create_action(priority_result_id: uuid.UUID, body: AnalystActionRequest, req
         "soar_executed": False,
         "response_request_id": str(response_request_id) if response_request_id else None,
         "response_action": response_action,
+        "request_status": "PENDING_APPROVAL" if response_request_id else None,
         "ttl_seconds": ttl_seconds,
         "soar_policy_version": SOAR_POLICY_VERSION if response_request_id else None,
     }
+
+
+RESPONSE_DECISIONS = {
+    "APPROVE_RESPONSE": "APPROVED_PENDING_DISPATCH",
+    "REJECT_RESPONSE": "REJECTED",
+}
+
+
+@app.post("/api/alerts/{priority_result_id}/response-requests/{request_id}/decision")
+def decide_response(priority_result_id: uuid.UUID, request_id: uuid.UUID, body: ResponseDecisionRequest):
+    action = body.action_type.strip().upper()
+    alias = body.analyst_alias.strip()
+    note = (body.note or "").strip()
+    if action not in RESPONSE_DECISIONS or not alias or not note:
+        raise HTTPException(400, "Approval or rejection requires an explicit alias and note")
+
+    with connect() as conn, conn.cursor() as cur:
+        # Lock the case first, in the same order as the alert action handler.
+        cur.execute("SELECT case_id FROM alert_cases WHERE priority_result_id=%s FOR UPDATE",
+                    (priority_result_id,))
+        case = cur.fetchone()
+        if not case:
+            raise HTTPException(404, "Response request not found for this alert")
+        cur.execute("""
+            SELECT r.request_status, a.analyst_alias AS requested_by_alias
+              FROM response_requests r
+              JOIN analyst_actions a ON a.action_id=r.requested_by_action_id
+             WHERE r.request_id=%s AND r.priority_result_id=%s AND r.case_id=%s FOR UPDATE OF r
+        """, (request_id, priority_result_id, case["case_id"]))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Response request not found for this alert")
+        if row["request_status"] != "PENDING_APPROVAL":
+            raise HTTPException(409, "Response request is no longer pending approval")
+        if action == "APPROVE_RESPONSE" and alias.casefold() == row["requested_by_alias"].strip().casefold():
+            raise HTTPException(400, "Approval requires an alias different from the requester")
+
+        decision_id = uuid.uuid4()
+        cur.execute("""
+            INSERT INTO response_approvals(decision_id,request_id,decision,analyst_alias,note)
+            VALUES (%s,%s,%s,%s,%s)
+            RETURNING decided_at
+        """, (decision_id, request_id, action, alias, note))
+        decided_at = cur.fetchone()["decided_at"]
+        status = RESPONSE_DECISIONS[action]
+        cur.execute("""
+            UPDATE response_requests
+               SET request_status=%s, updated_at=%s,
+                   completed_at=CASE WHEN %s='REJECTED' THEN %s ELSE completed_at END
+             WHERE request_id=%s AND request_status='PENDING_APPROVAL'
+        """, (status, decided_at, status, decided_at, request_id))
+        if cur.rowcount != 1:
+            raise HTTPException(409, "Response request is no longer pending approval")
+        conn.commit()
+
+    return serialize({
+        "request_id": request_id, "priority_result_id": priority_result_id, "case_id": case["case_id"],
+        "decision_id": decision_id, "decision": action, "decided_by_alias": alias,
+        "decision_note": note, "decided_at": decided_at, "request_status": status,
+    })

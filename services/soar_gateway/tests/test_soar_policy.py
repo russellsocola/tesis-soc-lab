@@ -6,6 +6,7 @@ from soar_policy import (
     MAX_TTL_SECONDS,
     MIN_TTL_SECONDS,
     SOAR_POLICY_VERSION,
+    build_audit_payload,
     build_shuffle_payload,
     normalize_mode,
     normalize_response_action,
@@ -57,7 +58,9 @@ class SoarPolicyTests(unittest.TestCase):
             "target_value": "203.0.113.9",
             "requested_ttl_seconds": 300,
         }
-        payload = build_shuffle_payload(row, "http://callback/api", "token")
+        audit = build_audit_payload(row)
+        payload = build_shuffle_payload(audit, "http://callback/api", "token")
+        self.assertNotIn("callback", audit)
         self.assertEqual(payload["soar_policy_version"], SOAR_POLICY_VERSION)
         self.assertEqual(payload["approval"]["source"], "HUMAN_IN_THE_LOOP")
         self.assertEqual(payload["approval"]["analyst_alias"], "analyst-lab")

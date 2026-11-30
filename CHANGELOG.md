@@ -1,3 +1,13 @@
+## 0.14.0 — 2026-11-29
+
+- Incorpora CUS-5A y la migración 011. El gateway reserva la ejecución antes del HTTP, evita el reenvío ciego y protege el callback temprano e idempotente. Los resultados inciertos quedan en `OUTCOME_UNKNOWN` y el token se separa de la auditoría.
+- Incorpora CUS-5B y la migración 012. `response_approvals` conserva la decisión humana separada. `REQUEST_RESPONSE` deja la solicitud en `PENDING_APPROVAL` hasta `APPROVE_RESPONSE` o `REJECT_RESPONSE`.
+- Incorpora CUS-5C con `cus5-demo` y el workflow **TESIS CUS-5 Lab Callback v1.0.0**.
+- Valida el gate previo a la aprobación con cero ejecuciones, cero despachos y cero eventos Kafka atribuibles a la solicitud.
+- Verifica Shuffle real de laboratorio con callback `SUCCEEDED`, `soc.actions.requested` y `soc.actions.results` cotejados con PostgreSQL. Se observó una ejecución y ningún segundo despacho en la ventana de la corrida.
+- Conserva siete `DISPATCHED` históricos sin resultado terminal confirmado y fuera del reclamo.
+- Suite offline completa con 188/188 pruebas aprobadas.
+
 ## 0.13.0 — 2026-11-28
 
 - Añade CUS-4 Human-in-the-Loop y mejora la presentación de Analyst Console con los IDs de revisión y la evidencia Wazuh, RF, MBK y Priority.

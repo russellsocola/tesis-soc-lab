@@ -1,0 +1,104 @@
+{
+  "id": "cea30812-817e-439f-ae7e-e417ef440299",
+  "name": "TESIS CUS-5 Lab Callback v1.0.0",
+  "description": "TEMP_BLOCK_IP | LAB_ENGINEERING | TEST-NET | NO_REAL_FIREWALL_BLOCKING",
+  "start": "d4d85226-d586-4d1b-8419-56cc0abe1bc5",
+  "is_valid": true,
+  "sharing": "private",
+  "public": false,
+  "configuration": {
+    "exit_on_error": false,
+    "start_from_top": false,
+    "skip_notifications": false
+  },
+  "execution_environment": "Shuffle",
+  "actions": [
+    {
+      "app_name": "Shuffle Tools",
+      "app_version": "1.2.0",
+      "app_id": "c47f01b9-1e5d-4a3e-9a71-2704e9b0719a",
+      "environment": "Shuffle",
+      "position": {
+        "x": 650,
+        "y": 380
+      },
+      "name": "execute_python",
+      "label": "CUS5_Callback",
+      "id": "64c766a6-a8c3-4184-b79a-961e3d350784",
+      "is_valid": true,
+      "isStartNode": false,
+      "authentication_id": "",
+      "execution_variable": {},
+      "run_magic_input": false,
+      "run_magic_output": false,
+      "parameters": [
+        {
+          "name": "code",
+          "value": "import ipaddress\nimport json\nfrom urllib.parse import urlsplit\nfrom uuid import UUID\n\nimport requests\n\n\ndef callback_result():\n    try:\n        # Shuffle Tools exposes the SDK instance as self.\n        argument = self.full_execution[\"execution_argument\"]\n        event = json.loads(argument) if isinstance(argument, str) else argument\n        request_id = str(UUID(event[\"request_id\"]))\n        execution_id = str(UUID(self.current_execution_id))\n\n        callback = event[\"callback\"]\n        url = callback[\"url\"]\n        endpoint = urlsplit(url)\n        if (endpoint.scheme not in {\"http\", \"https\"} or endpoint.hostname not in {\"host.docker.internal\", \"soclab-soar-gateway\"}\n                or endpoint.path != \"/api/v1/shuffle/callback\"\n                or endpoint.username is not None or endpoint.password is not None\n                or endpoint.query or endpoint.fragment):\n            return {\"callback_delivered\": False}\n        token = callback[\"token\"]\n\n        response = event.get(\"response\")\n        target = response.get(\"target_value\") if isinstance(response, dict) else None\n        try:\n            address = ipaddress.IPv4Address(target)\n            test_net = any(address in ipaddress.IPv4Network(network)\n                           for network in (\"192.0.2.0/24\", \"198.51.100.0/24\", \"203.0.113.0/24\"))\n        except (ValueError, TypeError):\n            test_net = False\n        ttl = response.get(\"ttl_seconds\") if isinstance(response, dict) else None\n        valid = (isinstance(response, dict) and response.get(\"action\") == \"TEMP_BLOCK_IP\"\n                 and response.get(\"target_type\") == \"ipv4\" and test_net\n                 and response.get(\"lab_scope\") is True and response.get(\"temporary\") is True\n                 and type(ttl) is int and 30 <= ttl <= 3600)\n        status = \"SUCCEEDED\" if valid else \"FAILED\"\n        result = {\"lab_only\": True, \"scope\": \"LAB_ENGINEERING\",\n                  \"network\": \"TEST-NET\", \"safety\": \"NO_REAL_FIREWALL_BLOCKING\"}\n        if not valid:\n            result[\"error\"] = \"Response outside CUS-5 laboratory policy\"\n        if not isinstance(token, str) or not token.strip():\n            return {\"callback_delivered\": False}\n        body = {\"request_id\": request_id, \"external_execution_id\": execution_id,\n                \"status\": status, \"result\": result}\n        with requests.Session() as client:\n            client.trust_env = False\n            reply = client.post(url, headers={\"X-SOC-LAB-Callback-Token\": token},\n                                json=body, timeout=10, allow_redirects=False, stream=True)\n            with reply:\n                delivered = 200 <= reply.status_code < 300\n        return {\"callback_delivered\": delivered, \"status\": status}\n    except Exception:\n        # Do not expose exception strings, arguments, response bodies or headers.\n        return {\"callback_delivered\": False}\n\n\nprint(json.dumps(callback_result()))\n",
+          "variant": "STATIC_VALUE",
+          "required": true,
+          "multiline": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  ],
+  "triggers": [
+    {
+      "app_name": "Webhook",
+      "app_version": "1.0.0",
+      "environment": "Shuffle",
+      "trigger_type": "WEBHOOK",
+      "name": "Webhook",
+      "position": {
+        "x": 360,
+        "y": 380
+      },
+      "priority": 0,
+      "id": "d4d85226-d586-4d1b-8419-56cc0abe1bc5",
+      "status": "stopped",
+      "is_valid": true,
+      "isStartNode": true,
+      "label": "CUS5_Webhook",
+      "parameters": [
+        {
+          "name": "url",
+          "value": ""
+        },
+        {
+          "name": "tmp",
+          "value": ""
+        },
+        {
+          "name": "auth_headers",
+          "value": ""
+        },
+        {
+          "name": "custom_response_body",
+          "value": ""
+        },
+        {
+          "name": "await_response",
+          "value": "false"
+        }
+      ]
+    }
+  ],
+  "branches": [
+    {
+      "id": "4c809f2a-f6b1-439e-990a-1fa4985a64d8",
+      "source_id": "d4d85226-d586-4d1b-8419-56cc0abe1bc5",
+      "destination_id": "64c766a6-a8c3-4184-b79a-961e3d350784",
+      "conditions": null,
+      "has_errors": false,
+      "label": ""
+    }
+  ],
+  "visual_branches": [],
+  "comments": [],
+  "workflow_variables": [],
+  "example_argument": "",
+  "default_return_value": ""
+}
